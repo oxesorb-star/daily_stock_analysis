@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime, time
+from threading import RLock
 from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
@@ -21,6 +22,12 @@ _PERIOD_COUNTS = {
     "60m": 24,
     "15m": 32,
     "5m": 48,
+}
+
+_PERIOD_REFRESH_COUNTS = {
+    "60m": 3,
+    "15m": 3,
+    "5m": 3,
 }
 
 _MIN_ROWS = {
@@ -104,12 +111,130 @@ class IntradayTimeframeConfirmationService:
 
     def __init__(self, fetcher_manager: Optional[DataFetcherManager] = None) -> None:
         self.fetcher_manager = fetcher_manager or DataFetcherManager()
-        self._period_cache: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        self._period_cache = self._ensure_shared_period_cache()
+        self._period_cache_lock = self._ensure_shared_period_cache_lock()
+
+    def _ensure_shared_period_cache(self) -> Dict[Tuple[str, str], Dict[str, Any]]:
+        shared_cache = getattr(
+            self.fetcher_manager,
+            "_intraday_confirmation_period_cache",
+            None,
+        )
+        if not isinstance(shared_cache, dict):
+            shared_cache = {}
+            setattr(
+                self.fetcher_manager,
+                "_intraday_confirmation_period_cache",
+                shared_cache,
+            )
+        return shared_cache
+
+    def _ensure_shared_period_cache_lock(self) -> RLock:
+        shared_lock = getattr(
+            self.fetcher_manager,
+            "_intraday_confirmation_period_cache_lock",
+            None,
+        )
+        if shared_lock is None:
+            shared_lock = RLock()
+            setattr(
+                self.fetcher_manager,
+                "_intraday_confirmation_period_cache_lock",
+                shared_lock,
+            )
+        return shared_lock
+
+    def _current_cache_session_key(self) -> str:
+        return datetime.now().strftime("%Y-%m-%d")
+
+    def _reset_cache_if_new_session(self) -> None:
+        session_key = self._current_cache_session_key()
+        current_session_key = getattr(
+            self.fetcher_manager,
+            "_intraday_confirmation_cache_session_key",
+            None,
+        )
+        if current_session_key == session_key:
+            return
+        with self._period_cache_lock:
+            current_session_key = getattr(
+                self.fetcher_manager,
+                "_intraday_confirmation_cache_session_key",
+                None,
+            )
+            if current_session_key == session_key:
+                return
+            self._period_cache.clear()
+            setattr(
+                self.fetcher_manager,
+                "_intraday_confirmation_cache_session_key",
+                session_key,
+            )
+
+    def _get_cached_period_payload(
+        self,
+        stock_code: str,
+        period: str,
+    ) -> Optional[Dict[str, Any]]:
+        with self._period_cache_lock:
+            return self._period_cache.get((stock_code, period))
+
+    def _set_cached_period_payload(
+        self,
+        stock_code: str,
+        period: str,
+        payload: Dict[str, Any],
+    ) -> None:
+        with self._period_cache_lock:
+            self._period_cache[(stock_code, period)] = payload
+
+    def _merge_period_payload(
+        self,
+        *,
+        period: str,
+        existing_payload: Optional[Dict[str, Any]],
+        incoming_df: pd.DataFrame,
+        source: Optional[str],
+        max_rows: int,
+    ) -> Dict[str, Any]:
+        frames: List[pd.DataFrame] = []
+        existing_source = None
+        if isinstance(existing_payload, dict):
+            existing_source = existing_payload.get("source")
+            existing_df = existing_payload.get("data")
+            if isinstance(existing_df, pd.DataFrame) and not existing_df.empty:
+                frames.append(existing_df)
+        if incoming_df is not None and not incoming_df.empty:
+            frames.append(incoming_df)
+
+        if not frames:
+            return self._build_period_payload(
+                period=period,
+                df=pd.DataFrame(),
+                source=source or existing_source,
+            )
+
+        merged_df = pd.concat(frames, ignore_index=True)
+        if "date" in merged_df.columns:
+            merged_df = (
+                merged_df.sort_values("date")
+                .drop_duplicates(subset=["date"], keep="last")
+                .reset_index(drop=True)
+            )
+        if max_rows > 0 and len(merged_df) > max_rows:
+            merged_df = merged_df.tail(max_rows).reset_index(drop=True)
+        return self._build_period_payload(
+            period=period,
+            df=merged_df,
+            source=source or existing_source,
+        )
 
     def prefetch_periods(self, stock_codes: List[str]) -> None:
         batch_fetch = getattr(self.fetcher_manager, "get_intraday_data_batch", None)
         if not callable(batch_fetch):
             return
+
+        self._reset_cache_if_new_session()
 
         normalized_codes = [
             normalize_stock_code(stock_code)
@@ -121,36 +246,74 @@ class IntradayTimeframeConfirmationService:
             return
 
         prefetched_entries = 0
+        refreshed_entries = 0
         for period, count in _PERIOD_COUNTS.items():
             missing_codes = [
                 stock_code for stock_code in normalized_codes
-                if (stock_code, period) not in self._period_cache
+                if self._get_cached_period_payload(stock_code, period) is None
             ]
-            if not missing_codes:
-                continue
-            try:
-                batch_results = batch_fetch(missing_codes, period=period, count=count)
-            except Exception as exc:  # pragma: no cover - fail-open guard
-                logger.info("[IntradayConfirm] 批量获取 %s 分钟线失败: %s", period, exc)
-                continue
+            warm_codes = [
+                stock_code for stock_code in normalized_codes
+                if stock_code not in missing_codes
+            ]
 
-            for stock_code, payload in (batch_results or {}).items():
-                if not isinstance(payload, tuple) or len(payload) != 2:
-                    continue
-                df, source = payload
-                normalized_code = normalize_stock_code(stock_code)
-                self._period_cache[(normalized_code, period)] = self._build_period_payload(
-                    period=period,
-                    df=df,
-                    source=source,
-                )
-                prefetched_entries += 1
+            if missing_codes:
+                try:
+                    batch_results = batch_fetch(missing_codes, period=period, count=count)
+                except Exception as exc:  # pragma: no cover - fail-open guard
+                    logger.info("[IntradayConfirm] 批量获取 %s 分钟线失败: %s", period, exc)
+                else:
+                    for stock_code, payload in (batch_results or {}).items():
+                        if not isinstance(payload, tuple) or len(payload) != 2:
+                            continue
+                        df, source = payload
+                        normalized_code = normalize_stock_code(stock_code)
+                        self._set_cached_period_payload(
+                            normalized_code,
+                            period,
+                            self._build_period_payload(
+                                period=period,
+                                df=df,
+                                source=source,
+                            ),
+                        )
+                        prefetched_entries += 1
 
-        if prefetched_entries > 0:
+            refresh_count = _PERIOD_REFRESH_COUNTS.get(period, 0)
+            if warm_codes and refresh_count > 0:
+                try:
+                    refresh_results = batch_fetch(
+                        warm_codes,
+                        period=period,
+                        count=refresh_count,
+                    )
+                except Exception as exc:  # pragma: no cover - fail-open guard
+                    logger.info("[IntradayConfirm] 批量刷新 %s 分钟线失败: %s", period, exc)
+                else:
+                    for stock_code, payload in (refresh_results or {}).items():
+                        if not isinstance(payload, tuple) or len(payload) != 2:
+                            continue
+                        df, source = payload
+                        normalized_code = normalize_stock_code(stock_code)
+                        self._set_cached_period_payload(
+                            normalized_code,
+                            period,
+                            self._merge_period_payload(
+                                period=period,
+                                existing_payload=self._get_cached_period_payload(normalized_code, period),
+                                incoming_df=df,
+                                source=source,
+                                max_rows=count,
+                            ),
+                        )
+                        refreshed_entries += 1
+
+        if prefetched_entries > 0 or refreshed_entries > 0:
             logger.info(
-                "[IntradayConfirm] 批量预取分钟线完成: codes=%s cached=%s",
+                "[IntradayConfirm] 批量预取分钟线完成: codes=%s cold=%s refresh=%s",
                 len(normalized_codes),
                 prefetched_entries,
+                refreshed_entries,
             )
 
     def confirm(
@@ -207,17 +370,18 @@ class IntradayTimeframeConfirmationService:
         return confirmation
 
     def _fetch_periods(self, stock_code: str) -> Dict[str, Dict[str, Any]]:
+        self._reset_cache_if_new_session()
         payload: Dict[str, Dict[str, Any]] = {}
         normalized_code = normalize_stock_code(stock_code)
         for period, count in _PERIOD_COUNTS.items():
-            cached_payload = self._period_cache.get((normalized_code, period))
+            cached_payload = self._get_cached_period_payload(normalized_code, period)
             if cached_payload is not None:
                 payload[period] = cached_payload
                 continue
             try:
                 df, source = self.fetcher_manager.get_intraday_data(stock_code, period=period, count=count)
                 period_payload = self._build_period_payload(period=period, df=df, source=source)
-                self._period_cache[(normalized_code, period)] = period_payload
+                self._set_cached_period_payload(normalized_code, period, period_payload)
                 payload[period] = period_payload
             except Exception as exc:  # pragma: no cover - defensive fallback
                 logger.info("[IntradayConfirm] %s 获取 %s 分钟线失败: %s", stock_code, period, exc)

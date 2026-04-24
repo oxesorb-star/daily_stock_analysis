@@ -40,8 +40,8 @@ class _DummyFetcherManager:
         return response
 
 
-def _make_frame(rows, *, freq, default_volume=1000.0):
-    start = pd.Timestamp("2026-04-15 09:30:00")
+def _make_frame(rows, *, freq, default_volume=1000.0, start=None):
+    start = pd.Timestamp(start or "2026-04-15 09:30:00")
     freq_text = str(freq)
     if not any(char.isdigit() for char in freq_text):
         freq_text = f"1{freq_text}"
@@ -231,6 +231,124 @@ class IntradayTimeframeConfirmationServiceTestCase(unittest.TestCase):
                 (("600519",), "5m", 48),
             ],
         )
+
+    def test_prefetch_periods_reuses_shared_cache_and_only_refreshes_tail_batch(self):
+        manager = _DummyFetcherManager(
+            responses={},
+            batch_responses={
+                "60m": {
+                    "600519": (_make_frame(list(range(100, 124)), freq="60min"), "TickFlowFetcher"),
+                },
+                "15m": {
+                    "600519": (_make_frame(list(range(200, 232)), freq="15min"), "TickFlowFetcher"),
+                },
+                "5m": {
+                    "600519": (_make_frame(list(range(300, 348)), freq="5min"), "TickFlowFetcher"),
+                },
+            },
+        )
+
+        first_service = IntradayTimeframeConfirmationService(fetcher_manager=manager)
+        with patch.object(first_service, "_current_cache_session_key", return_value="2026-04-24"):
+            first_service.prefetch_periods(["600519"])
+
+        manager.batch_responses = {
+            "60m": {
+                "600519": (
+                    _make_frame([500, 501, 502], freq="60min", start="2026-04-16 09:30:00"),
+                    "TickFlowFetcher",
+                ),
+            },
+            "15m": {
+                "600519": (
+                    _make_frame([600, 601, 602], freq="15min", start="2026-04-16 09:30:00"),
+                    "TickFlowFetcher",
+                ),
+            },
+            "5m": {
+                "600519": (
+                    _make_frame([700, 701, 702], freq="5min", start="2026-04-15 13:30:00"),
+                    "TickFlowFetcher",
+                ),
+            },
+        }
+
+        second_service = IntradayTimeframeConfirmationService(fetcher_manager=manager)
+        with patch.object(second_service, "_current_cache_session_key", return_value="2026-04-24"):
+            second_service.prefetch_periods(["600519"])
+
+        self.assertEqual(
+            manager.batch_calls,
+            [
+                (("600519",), "60m", 24),
+                (("600519",), "15m", 32),
+                (("600519",), "5m", 48),
+                (("600519",), "60m", 3),
+                (("600519",), "15m", 3),
+                (("600519",), "5m", 3),
+            ],
+        )
+
+        cache_60m = second_service._period_cache[("600519", "60m")]["data"]
+        cache_15m = second_service._period_cache[("600519", "15m")]["data"]
+        cache_5m = second_service._period_cache[("600519", "5m")]["data"]
+        self.assertEqual(len(cache_60m), 24)
+        self.assertEqual(len(cache_15m), 32)
+        self.assertEqual(len(cache_5m), 48)
+        self.assertEqual(float(cache_60m["close"].iloc[-1]), 502.0)
+        self.assertEqual(float(cache_15m["close"].iloc[-1]), 602.0)
+        self.assertEqual(float(cache_5m["close"].iloc[-1]), 702.0)
+
+    def test_prefetch_periods_resets_shared_cache_when_session_changes(self):
+        manager = _DummyFetcherManager(
+            responses={},
+            batch_responses={
+                "60m": {
+                    "600519": (_make_frame(list(range(100, 124)), freq="60min"), "TickFlowFetcher"),
+                },
+                "15m": {
+                    "600519": (_make_frame(list(range(200, 232)), freq="15min"), "TickFlowFetcher"),
+                },
+                "5m": {
+                    "600519": (_make_frame(list(range(300, 348)), freq="5min"), "TickFlowFetcher"),
+                },
+            },
+        )
+
+        first_service = IntradayTimeframeConfirmationService(fetcher_manager=manager)
+        with patch.object(first_service, "_current_cache_session_key", return_value="2026-04-24"):
+            first_service.prefetch_periods(["600519"])
+
+        manager.batch_responses = {
+            "60m": {
+                "600519": (_make_frame(list(range(400, 424)), freq="60min"), "TickFlowFetcher"),
+            },
+            "15m": {
+                "600519": (_make_frame(list(range(500, 532)), freq="15min"), "TickFlowFetcher"),
+            },
+            "5m": {
+                "600519": (_make_frame(list(range(600, 648)), freq="5min"), "TickFlowFetcher"),
+            },
+        }
+
+        second_service = IntradayTimeframeConfirmationService(fetcher_manager=manager)
+        with patch.object(second_service, "_current_cache_session_key", return_value="2026-04-25"):
+            second_service.prefetch_periods(["600519"])
+
+        self.assertEqual(
+            manager.batch_calls,
+            [
+                (("600519",), "60m", 24),
+                (("600519",), "15m", 32),
+                (("600519",), "5m", 48),
+                (("600519",), "60m", 24),
+                (("600519",), "15m", 32),
+                (("600519",), "5m", 48),
+            ],
+        )
+        cache_60m = second_service._period_cache[("600519", "60m")]["data"]
+        self.assertEqual(float(cache_60m["close"].iloc[0]), 400.0)
+        self.assertEqual(float(cache_60m["close"].iloc[-1]), 423.0)
 
     def test_confirm_degrades_to_ready_when_5m_fetch_is_unavailable(self):
         fetcher_manager = _DummyFetcherManager(

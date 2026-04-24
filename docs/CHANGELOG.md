@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 <!-- 新条目格式：- [类型] 描述（类型取值：新功能/改进/修复/文档/测试/chore）-->
 <!-- 每条独立一行追加到本段末尾，无需分类标题，合并时冲突最小 -->
 
+- [改进] 盘中 60m/15m/5m 分钟线确认新增跨扫描滚动缓存（2026-04-24）：`src/services/intraday_timeframe_confirmation.py` 现在把分钟线缓存挂到共享 `fetcher_manager` 上，同一交易日内首次扫描仍按标的池批量预热完整窗口，后续扫描只按股票池批量补最近 3 根 bar 并滚动合并到既有 60m/15m/5m 窗口，避免每轮都整窗重拉；跨交易日会自动清空并重新预热，保持 fail-open 回退不变。新增 `tests/test_intraday_timeframe_confirmation.py` 烟测覆盖“第二轮只做 tail refresh”和“跨日自动 reset”两条行为。
+
 - [修复] 盘中 watch scan 的 TickFlow 批量拉取链路补齐到分钟线与实时行情两侧（2026-04-24）：`src/services/intraday_monitor_service.py` 现在会在 atomic watch scan 开始时统一 warm up 60m/15m/5m 分钟线，`src/services/intraday_timeframe_confirmation.py` 复用批量缓存而不再对每个候选逐股逐周期拉取；同时参考 TickFlow `GET /v1/quotes` 官方文档，`data_provider/base.py` 现把实时行情预取接到 `TickFlowFetcher.batch_get_realtime_quotes()`，并通过 manager 级短 TTL cache 复用后续 `get_realtime_quote()`，减少 live watch scan 在 quote 与分钟线两侧的逐股请求和限流风险。
 - [文档] 建立本地私有版本流治理（2026-04-23）：`AGENTS.md` 新增“每个完成任务本地 commit、绝不默认 push、脏工作树只精确 stage 当前任务文件”的长期规则；新增 `docs/local-version-history.md` 作为本地版本号与回退说明账本，后续每次需要留痕的任务都同步维护本文件与 `docs/CHANGELOG.md`。同时把 `CLAUDE.md` 的治理约束补成 Windows 兼容语义：优先使用软链接，权限受限时允许内容严格等于 `AGENTS.md` 的占位文件通过本地校验。
 - [新功能] 新增可选 Ricequant RQData provider skeleton（2026-04-23）：`data_provider/rqdata_fetcher.py` 以默认关闭、动态 import、登录失败 fail-open 的方式接入米筐，先覆盖 A 股 / ETF 的前复权日线、分钟线与实时快照；`.env.example` 新增 `RQDATA_*` 配置示例，如需让实时优先走米筐可显式把 `rqdata` 放到 `REALTIME_SOURCE_PRIORITY` 首位；新增 `scripts/rqdata_smoke.py` 作为本地安装/登录/API 烟测脚本，另补 `docs/ricequant-rqdata-rollout-20260423.md` 记录“实时支持 + 默认前复权”结论、接入方式与四年期高 ROI 使用顺序。README 未更新，因为这次属于专题数据源接入与研究路线文档，信息已落在专题文档中。

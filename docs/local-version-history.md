@@ -11,6 +11,8 @@
 
 当前版本
 
+- `local-2026.04.24-r2`：在前一版“按池批量拉分钟线”基础上，进一步把 60m/15m/5m 确认缓存提升为同一交易日内的跨扫描滚动缓存：首轮按股票池批量预热完整窗口，后续各轮只按股票池补最近 3 根 bar 并滚动合并，跨交易日自动 reset；这样继续保留原有确认逻辑和 fail-open 回退，但把 live watch scan 每轮整窗重拉的请求量再压低一层。
+
 - `local-2026.04.24-r1`：修复盘中 watch scan 的 TickFlow 批量拉取缺口；把 60m/15m/5m 确认改成按标的池批量预取并复用缓存，同时把实时行情预取接到 TickFlow 官方 `quotes` 批量接口并在 manager 层短时复用，避免 live 链路在分钟线和 quote 两侧继续逐股请求，降低“有扫描但确认层/行情层被限流打断、最终无推送”的概率。
 - `local-2026.04.23-r2`：新增 Ricequant RQData 可选 provider skeleton，完成 `.env.example` / `data_provider/` 接入闭环，并补充 `scripts/rqdata_smoke.py` 与 `docs/ricequant-rqdata-rollout-20260423.md`，用于后续本机安装验证与四年期研究路线推进。
 - `local-2026.04.23-r1`：建立本地私有版本流规则，要求每次完成任务后仅本地 commit、同步维护 `docs/CHANGELOG.md` 与本文件；同时补齐 `CLAUDE.md` 的 Windows 兼容治理，允许在无法落地软链接时使用 `AGENTS.md` 文本占位文件通过本地校验。
