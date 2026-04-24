@@ -40,11 +40,35 @@ class _DummyFetcher:
         return self._result
 
 
-def _make_quote(code: str = "600519", name: str = "贵州茅台") -> UnifiedRealtimeQuote:
+class _DummyTickFlowBatchFetcher:
+    def __init__(self, quotes_by_code):
+        self._quotes_by_code = dict(quotes_by_code)
+        self.batch_calls = []
+        self.single_calls = []
+
+    def batch_get_realtime_quotes(self, stock_codes):
+        normalized = tuple(stock_codes)
+        self.batch_calls.append(normalized)
+        return {
+            code: self._quotes_by_code[code]
+            for code in normalized
+            if code in self._quotes_by_code
+        }
+
+    def get_realtime_quote(self, stock_code):
+        self.single_calls.append(stock_code)
+        return self._quotes_by_code.get(stock_code)
+
+
+def _make_quote(
+    code: str = "600519",
+    name: str = "贵州茅台",
+    source: RealtimeSource = RealtimeSource.AKSHARE_EM,
+) -> UnifiedRealtimeQuote:
     return UnifiedRealtimeQuote(
         code=code,
         name=name,
-        source=RealtimeSource.AKSHARE_EM,
+        source=source,
         price=1688.0,
         change_pct=1.2,
     )
@@ -169,3 +193,39 @@ def test_pipeline_logs_disabled_realtime_once_without_fetching_quote(caplog):
         if "历史收盘价继续分析" in record.message
     ]
     assert downgrade_logs == ["贵州茅台(600519) 实时行情已禁用，使用历史收盘价继续分析"]
+
+
+@patch("src.config.get_config")
+def test_prefetch_realtime_quotes_uses_tickflow_batch_cache(mock_get_config):
+    mock_get_config.return_value = SimpleNamespace(
+        enable_realtime_quote=True,
+        prefetch_realtime_quotes=True,
+        realtime_source_priority="tickflow",
+    )
+    manager = DataFetcherManager(fetchers=[_DummyFetcher("NoopFetcher", 0, result=None)])
+    tickflow_fetcher = _DummyTickFlowBatchFetcher(
+        {
+            "600519": _make_quote(source=RealtimeSource.TICKFLOW),
+            "000001": _make_quote(code="000001", name="平安银行", source=RealtimeSource.TICKFLOW),
+            "000002": _make_quote(code="000002", name="万科A", source=RealtimeSource.TICKFLOW),
+            "000333": _make_quote(code="000333", name="美的集团", source=RealtimeSource.TICKFLOW),
+            "002594": _make_quote(code="002594", name="比亚迪", source=RealtimeSource.TICKFLOW),
+        }
+    )
+
+    with patch.object(manager, "_get_tickflow_fetcher", return_value=tickflow_fetcher):
+        prefetched = manager.prefetch_realtime_quotes(["600519", "000001", "000002", "000333", "002594"])
+        quote = manager.get_realtime_quote("600519")
+
+    assert prefetched == 5
+    assert tickflow_fetcher.batch_calls == [(
+        "600519",
+        "000001",
+        "000002",
+        "000333",
+        "002594",
+    )]
+    assert tickflow_fetcher.single_calls == []
+    assert quote is not None
+    assert quote.name == "贵州茅台"
+    assert quote.source == RealtimeSource.TICKFLOW

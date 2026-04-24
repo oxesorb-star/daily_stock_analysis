@@ -496,6 +496,9 @@ class DataFetcherManager:
         self._fetcher_call_locks_lock = RLock()
         self._stock_name_cache: Dict[str, str] = {}
         self._stock_name_cache_lock = RLock()
+        self._realtime_quote_cache: Dict[str, Dict[str, Any]] = {}
+        self._realtime_quote_cache_lock = RLock()
+        self._realtime_quote_cache_ttl_seconds = 15.0
         
         if fetchers:
             # 按优先级排序
@@ -524,6 +527,12 @@ class DataFetcherManager:
             self._stock_name_cache = {}
         if not hasattr(self, "_stock_name_cache_lock") or self._stock_name_cache_lock is None:
             self._stock_name_cache_lock = RLock()
+        if not hasattr(self, "_realtime_quote_cache") or self._realtime_quote_cache is None:
+            self._realtime_quote_cache = {}
+        if not hasattr(self, "_realtime_quote_cache_lock") or self._realtime_quote_cache_lock is None:
+            self._realtime_quote_cache_lock = RLock()
+        if not hasattr(self, "_realtime_quote_cache_ttl_seconds") or self._realtime_quote_cache_ttl_seconds is None:
+            self._realtime_quote_cache_ttl_seconds = 15.0
 
     def _get_fetchers_snapshot(self) -> List[BaseFetcher]:
         self._ensure_concurrency_guards()
@@ -559,8 +568,48 @@ class DataFetcherManager:
             self._stock_name_cache[stock_code] = name
         return name
 
+    def _get_cached_realtime_quote(self, stock_code: str):
+        self._ensure_concurrency_guards()
+        cache_key = normalize_stock_code(stock_code)
+        now_ts = time.time()
+        with self._realtime_quote_cache_lock:
+            cached = self._realtime_quote_cache.get(cache_key)
+            if not isinstance(cached, dict):
+                return None
+            cached_ts = float(cached.get("ts", 0.0) or 0.0)
+            ttl_seconds = float(self._realtime_quote_cache_ttl_seconds or 0.0)
+            if ttl_seconds > 0 and now_ts - cached_ts > ttl_seconds:
+                self._realtime_quote_cache.pop(cache_key, None)
+                return None
+            quote = cached.get("quote")
+            if quote is None:
+                self._realtime_quote_cache.pop(cache_key, None)
+                return None
+            return quote
+
+    def _cache_realtime_quote(self, stock_code: str, quote) -> None:
+        if quote is None or not hasattr(quote, "has_basic_data") or not quote.has_basic_data():
+            return
+        self._ensure_concurrency_guards()
+        cache_key = normalize_stock_code(stock_code)
+        with self._realtime_quote_cache_lock:
+            self._realtime_quote_cache[cache_key] = {
+                "quote": quote,
+                "ts": time.time(),
+            }
+        self._cache_stock_name(cache_key, getattr(quote, "name", None))
+
+    def _cache_realtime_quotes(self, quotes_by_code: Dict[str, Any]) -> int:
+        cached_count = 0
+        for stock_code, quote in (quotes_by_code or {}).items():
+            if quote is None or not hasattr(quote, "has_basic_data") or not quote.has_basic_data():
+                continue
+            self._cache_realtime_quote(stock_code, quote)
+            cached_count += 1
+        return cached_count
+
     def _get_tickflow_fetcher(self):
-        """Lazily create a TickFlow fetcher for market-review-only calls."""
+        """Lazily create a TickFlow fetcher for CN daily/realtime/review calls."""
         from src.config import get_config
 
         config = get_config()
@@ -1040,6 +1089,72 @@ class DataFetcherManager:
         elapsed = time.time() - request_start
         logger.error(f"[数据源终止] {stock_code} 获取失败: elapsed={elapsed:.2f}s\n{error_summary}")
         raise DataFetchError(error_summary)
+
+    def get_intraday_data_batch(
+        self,
+        stock_codes: List[str],
+        *,
+        period: str = "1m",
+        count: Optional[int] = None,
+    ) -> Dict[str, Tuple[pd.DataFrame, str]]:
+        """批量获取分钟线数据，优先复用 TickFlow 的批量接口。"""
+        normalized_codes = [
+            normalize_stock_code(stock_code)
+            for stock_code in (stock_codes or [])
+            if str(stock_code or "").strip()
+        ]
+        normalized_codes = list(dict.fromkeys(code for code in normalized_codes if code))
+        if not normalized_codes:
+            return {}
+
+        request_start = time.time()
+        results: Dict[str, Tuple[pd.DataFrame, str]] = {}
+        remaining_codes = list(normalized_codes)
+
+        tickflow_fetcher = self._get_tickflow_fetcher()
+        if tickflow_fetcher is not None and hasattr(tickflow_fetcher, "get_intraday_data_batch"):
+            try:
+                batch_results = self._call_fetcher_method(
+                    tickflow_fetcher,
+                    "get_intraday_data_batch",
+                    remaining_codes,
+                    period=period,
+                    count=count,
+                )
+                for stock_code, df in (batch_results or {}).items():
+                    normalized_code = normalize_stock_code(stock_code)
+                    if df is None or df.empty:
+                        continue
+                    results[normalized_code] = (df, "TickFlowFetcher")
+                    if normalized_code in remaining_codes:
+                        remaining_codes.remove(normalized_code)
+
+                if batch_results:
+                    elapsed = time.time() - request_start
+                    logger.info(
+                        "[数据源完成] 批量分钟线使用 [TickFlowFetcher] 获取成功: period=%s hit=%s/%s elapsed=%.2fs",
+                        period,
+                        len(results),
+                        len(normalized_codes),
+                        elapsed,
+                    )
+            except Exception as exc:
+                error_type, error_reason = summarize_exception(exc)
+                logger.warning(
+                    "[数据源失败 TickFlow] [TickFlowFetcher] 批量分钟线获取失败: period=%s codes=%s error_type=%s reason=%s",
+                    period,
+                    len(normalized_codes),
+                    error_type,
+                    error_reason,
+                )
+
+        for stock_code in remaining_codes:
+            try:
+                results[stock_code] = self.get_intraday_data(stock_code, period=period, count=count)
+            except Exception:
+                continue
+
+        return results
     
     @property
     def available_fetchers(self) -> List[str]:
@@ -1081,6 +1196,26 @@ class DataFetcherManager:
         if not config.enable_realtime_quote:
             logger.debug("[预取] 实时行情功能已禁用，跳过预取")
             return 0
+
+        # 如果股票数量少于 5 个，不进行批量预取（逐个查询更高效）
+        if len(stock_codes) < 5:
+            logger.info(f"[预取] 股票数量 {len(stock_codes)} < 5，跳过批量预取")
+            return 0
+
+        tickflow_fetcher = self._get_tickflow_fetcher()
+        if tickflow_fetcher is not None and hasattr(tickflow_fetcher, 'batch_get_realtime_quotes'):
+            try:
+                quotes = self._call_fetcher_method(
+                    tickflow_fetcher,
+                    'batch_get_realtime_quotes',
+                    stock_codes,
+                )
+                cached_count = self._cache_realtime_quotes(quotes)
+                if cached_count > 0:
+                    logger.info(f"[预取] TickFlow 批量实时行情预取完成，命中 {cached_count}/{len(stock_codes)} 只")
+                    return cached_count
+            except Exception as exc:
+                logger.warning(f"[预取] TickFlow 批量实时行情预取失败，回退原有预取逻辑: {exc}")
         
         # 检查优先级中是否包含全量拉取数据源
         # 注意：新增全量接口（如 tushare_realtime）时需同步更新此列表
@@ -1100,11 +1235,6 @@ class DataFetcherManager:
         # 如果没有全量数据源，或者全量数据源排在第 3 位之后，跳过预取
         if first_bulk_source_index is None or first_bulk_source_index >= 2:
             logger.info(f"[预取] 当前优先级使用轻量级数据源(sina/tencent)，无需预取")
-            return 0
-        
-        # 如果股票数量少于 5 个，不进行批量预取（逐个查询更高效）
-        if len(stock_codes) < 5:
-            logger.info(f"[预取] 股票数量 {len(stock_codes)} < 5，跳过批量预取")
             return 0
         
         logger.info(f"[预取] 开始批量预取实时行情，共 {len(stock_codes)} 只股票...")
@@ -1132,12 +1262,13 @@ class DataFetcherManager:
         获取实时行情数据（自动故障切换）
         
         故障切换策略（按配置的优先级）：
-        1. 美股：使用 YfinanceFetcher.get_realtime_quote()
-        2. EfinanceFetcher.get_realtime_quote()
-        3. AkshareFetcher.get_realtime_quote(source="em")  - 东财
-        4. AkshareFetcher.get_realtime_quote(source="sina") - 新浪
-        5. AkshareFetcher.get_realtime_quote(source="tencent") - 腾讯
-        6. 返回 None（降级兜底）
+        1. 配置 TickFlow 时，个股实时行情优先尝试 TickFlow
+        2. 美股：使用 YfinanceFetcher.get_realtime_quote()
+        3. EfinanceFetcher.get_realtime_quote()
+        4. AkshareFetcher.get_realtime_quote(source="em")  - 东财
+        5. AkshareFetcher.get_realtime_quote(source="sina") - 新浪
+        6. AkshareFetcher.get_realtime_quote(source="tencent") - 腾讯
+        7. 返回 None（降级兜底）
         
         Args:
             stock_code: 股票代码
@@ -1151,7 +1282,6 @@ class DataFetcherManager:
         # Normalize code (strip SH/SZ prefix etc.)
         stock_code = normalize_stock_code(stock_code)
 
-        from .akshare_fetcher import _is_us_code
         from .us_index_mapping import is_us_index_code
         from src.config import get_config
 
@@ -1162,6 +1292,11 @@ class DataFetcherManager:
             logger.debug(f"[实时行情] 功能已禁用，跳过 {stock_code}")
             return None
 
+        cached_quote = self._get_cached_realtime_quote(stock_code)
+        if cached_quote is not None and not self._quote_needs_supplement(cached_quote):
+            logger.debug(f"[实时行情] {stock_code} 命中批量预取缓存")
+            return cached_quote
+
         # ----------------------------------------------------------
         # 美股 (指数 + 个股) / 港股 — 专用双源路由
         #   配置长桥后: Longbridge 首选, YFinance/AkShare 补充
@@ -1169,10 +1304,25 @@ class DataFetcherManager:
         #   美股指数:   始终 YFinance 首选（Longbridge 不提供指数行情）
         # ----------------------------------------------------------
         is_us_index = is_us_index_code(stock_code)
-        is_us = is_us_index or _is_us_code(stock_code)
+        is_us = _is_us_market(stock_code)
         is_hk = (not is_us) and _is_hk_market(stock_code)
 
         if is_us or is_hk:
+            tickflow_quote = cached_quote
+            tickflow_fetcher = self._get_tickflow_fetcher()
+            if tickflow_quote is None and tickflow_fetcher is not None and not is_us_index and hasattr(tickflow_fetcher, 'get_realtime_quote'):
+                try:
+                    tickflow_quote = self._call_fetcher_method(
+                        tickflow_fetcher,
+                        'get_realtime_quote',
+                        raw_stock_code or stock_code,
+                    )
+                    if tickflow_quote is not None and tickflow_quote.has_basic_data():
+                        self._cache_realtime_quote(stock_code, tickflow_quote)
+                        logger.info(f"[实时行情] {stock_code} 成功获取 (来源: tickflow)")
+                except Exception as e:
+                    logger.info(f"[实时行情] {stock_code} [tickflow] 失败: {str(e)}，继续尝试跨市场兜底")
+
             prefer_lb = self._longbridge_preferred() and not is_us_index
             if is_us:
                 primary_src = "LongbridgeFetcher" if prefer_lb else "YfinanceFetcher"
@@ -1187,9 +1337,14 @@ class DataFetcherManager:
                 primary_kw = {"source": "hk"} if primary_src == "AkshareFetcher" else {}
                 secondary_kw = {"source": "hk"} if secondary_src == "AkshareFetcher" else {}
 
-            primary_quote = self._try_fetcher_quote(stock_code, primary_src, **primary_kw)
-            if primary_quote is not None:
+            primary_quote = tickflow_quote
+            if primary_quote is None:
+                primary_quote = self._try_fetcher_quote(stock_code, primary_src, **primary_kw)
+            if primary_quote is not None and primary_quote is not tickflow_quote:
                 logger.info(f"[实时行情] {market_label} {stock_code} 成功获取 (来源: {primary_src})")
+            primary_quote = self._supplement_quote(
+                stock_code, primary_quote, primary_src, **primary_kw,
+            )
             primary_quote = self._supplement_quote(
                 stock_code, primary_quote, secondary_src, **secondary_kw,
             )
@@ -1198,6 +1353,25 @@ class DataFetcherManager:
             if log_final_failure:
                 logger.info(f"[实时行情] {market_label} {stock_code} 无可用数据源")
             return None
+
+        tickflow_primary_quote = cached_quote
+        tickflow_fetcher = self._get_tickflow_fetcher()
+        if tickflow_primary_quote is None and tickflow_fetcher is not None and hasattr(tickflow_fetcher, 'get_realtime_quote'):
+            try:
+                tickflow_primary_quote = self._call_fetcher_method(
+                    tickflow_fetcher,
+                    'get_realtime_quote',
+                    raw_stock_code or stock_code,
+                )
+                if tickflow_primary_quote is not None and tickflow_primary_quote.has_basic_data():
+                    self._cache_realtime_quote(stock_code, tickflow_primary_quote)
+                    logger.info(f"[实时行情] {stock_code} 成功获取 (来源: tickflow)")
+                    if not self._quote_needs_supplement(tickflow_primary_quote):
+                        return tickflow_primary_quote
+                else:
+                    tickflow_primary_quote = None
+            except Exception as e:
+                logger.info(f"[实时行情] {stock_code} [tickflow] 失败: {str(e)}，继续尝试配置内兜底链路")
         
         # 获取配置的数据源优先级
         source_priority = config.realtime_source_priority.split(',')
@@ -1205,10 +1379,13 @@ class DataFetcherManager:
         errors = []
         # primary_quote holds the first successful result; we may supplement
         # missing fields (volume_ratio, turnover_rate, etc.) from later sources.
-        primary_quote = None
+        primary_quote = tickflow_primary_quote
+        supplement_attempts = 0
         
         for source in source_priority:
             source = source.strip().lower()
+            if source == "tickflow":
+                continue
             
             try:
                 quote = None
@@ -1235,6 +1412,13 @@ class DataFetcherManager:
                         if fetcher.name == "AkshareFetcher":
                             if hasattr(fetcher, 'get_realtime_quote'):
                                 quote = self._call_fetcher_method(fetcher, 'get_realtime_quote', stock_code, source="sina")
+                            break
+
+                elif source == "rqdata":
+                    for fetcher in self._get_fetchers_snapshot():
+                        if fetcher.name == "RqDataFetcher":
+                            if hasattr(fetcher, 'get_realtime_quote'):
+                                quote = self._call_fetcher_method(fetcher, 'get_realtime_quote', raw_stock_code or stock_code)
                             break
                 
                 elif source in ("tencent", "akshare_qq"):
@@ -1263,7 +1447,6 @@ class DataFetcherManager:
                             return primary_quote
                         # Otherwise, continue to try later sources for missing fields
                         logger.debug(f"[实时行情] {stock_code} 部分字段缺失，尝试从后续数据源补充")
-                        supplement_attempts = 0
                     else:
                         # Supplement missing fields from this source (limit attempts)
                         supplement_attempts += 1
@@ -1379,12 +1562,6 @@ class DataFetcherManager:
         return q
 
     def _supplement_from_longbridge(self, stock_code: str, primary_quote):
-                elif source == "rqdata":
-                    for fetcher in self._get_fetchers_snapshot():
-                        if fetcher.name == "RqDataFetcher":
-                            if hasattr(fetcher, 'get_realtime_quote'):
-                                quote = self._call_fetcher_method(fetcher, 'get_realtime_quote', raw_stock_code or stock_code)
-                            break
         """Shortcut kept for backward-compat with A-share general loop."""
         return self._supplement_quote(stock_code, primary_quote, "LongbridgeFetcher")
 
