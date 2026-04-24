@@ -12,6 +12,7 @@
 
 当前版本
 
+- `local-2026.04.24-r4`（北京时间 2026-04-24 13:32）：修复盘中 sandbox-parity 止损监控读取实时价的类型错误；`src/services/intraday_stop_monitor_service.py` 之前把统一行情对象 `UnifiedRealtimeQuote` 当成 `dict`，导致动态止损与时间强退在 live 轮询里长期静默失效。本地回退价值明确：如果后续观察到止损提醒行为异常，可以直接回退这一版单独比对 stop monitor 链路。
 - `local-2026.04.24-r3`（北京时间 2026-04-24 13:00）：明确版本留痕新规，从本次起 `docs/CHANGELOG.md` 与 `docs/local-version-history.md` 的新增条目都补北京时间精确到分钟的时间戳；同步更新治理规则镜像，并已运行 `python scripts/check_ai_assets.py` 治理烟测。
 
 - `local-2026.04.24-r2`：在前一版“按池批量拉分钟线”基础上，进一步把 60m/15m/5m 确认缓存提升为同一交易日内的跨扫描滚动缓存：首轮按股票池批量预热完整窗口，后续各轮只按股票池补最近 3 根 bar 并滚动合并，跨交易日自动 reset；这样继续保留原有确认逻辑和 fail-open 回退，但把 live watch scan 每轮整窗重拉的请求量再压低一层。
