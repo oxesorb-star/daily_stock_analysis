@@ -9,8 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-<!-- 新条目格式：- [类型] 描述（类型取值：新功能/改进/修复/文档/测试/chore）-->
+<!-- 新条目格式：- [类型] 描述（北京时间 YYYY-MM-DD HH:MM；类型取值：新功能/改进/修复/文档/测试/chore） -->
 <!-- 每条独立一行追加到本段末尾，无需分类标题，合并时冲突最小 -->
+
+- [文档] 版本留痕规则新增北京时间精确时间要求（北京时间 2026-04-24 13:00）：`AGENTS.md`、`.github/copilot-instructions.md` 与 `.github/instructions/governance.instructions.md` 现在明确要求新写入 `docs/CHANGELOG.md` / `docs/local-version-history.md` 的条目带精确到分钟的时间戳；本次起按该格式执行，并继续保持扁平格式与精确 stage 的本地版本流约束。
 
 - [改进] 盘中 60m/15m/5m 分钟线确认新增跨扫描滚动缓存（2026-04-24）：`src/services/intraday_timeframe_confirmation.py` 现在把分钟线缓存挂到共享 `fetcher_manager` 上，同一交易日内首次扫描仍按标的池批量预热完整窗口，后续扫描只按股票池批量补最近 3 根 bar 并滚动合并到既有 60m/15m/5m 窗口，避免每轮都整窗重拉；跨交易日会自动清空并重新预热，保持 fail-open 回退不变。新增 `tests/test_intraday_timeframe_confirmation.py` 烟测覆盖“第二轮只做 tail refresh”和“跨日自动 reset”两条行为。
 
