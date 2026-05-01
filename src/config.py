@@ -159,6 +159,40 @@ def parse_env_float(
     return parsed
 
 
+def parse_stock_list(value: Optional[str]) -> List[str]:
+    """Parse stock list from env text, supporting both ASCII and full-width commas."""
+    if value is None:
+        return []
+    normalized = str(value).replace("，", ",")
+    return [
+        item.strip().upper()
+        for item in normalized.split(",")
+        if item and item.strip()
+    ]
+
+
+def parse_env_csv(value: Optional[str]) -> List[str]:
+    """Parse a comma-separated env value into a trimmed string list."""
+    if value is None:
+        return []
+    return [item.strip() for item in str(value).split(",") if item and item.strip()]
+
+
+def parse_env_float_list(value: Optional[str], *, field_name: str) -> List[float]:
+    """Parse a comma-separated float list with warning-based fallback semantics."""
+    parsed: List[float] = []
+    for index, raw_item in enumerate(parse_env_csv(value)):
+        parsed.append(
+            parse_env_float(
+                raw_item,
+                0.0,
+                field_name=f"{field_name}[{index}]",
+                minimum=0.0,
+            )
+        )
+    return parsed
+
+
 def normalize_news_strategy_profile(value: Optional[str]) -> str:
     """Normalize news strategy profile to known values."""
     candidate = (value or "short").strip().lower()
@@ -170,6 +204,33 @@ def resolve_news_window_days(news_max_age_days: int, news_strategy_profile: Opti
     profile = normalize_news_strategy_profile(news_strategy_profile)
     profile_days = NEWS_STRATEGY_WINDOWS.get(profile, NEWS_STRATEGY_WINDOWS["short"])
     return max(1, min(max(1, int(news_max_age_days)), profile_days))
+
+
+def _parse_intraday_sub_books(raw: Optional[str]) -> Tuple[Tuple[str, int, frozenset], ...]:
+    """把 INTRADAY_SUB_BOOKS_JSON 原文解析成规范化的子账本元组。
+
+    解析失败时返回空元组并 warning，保证不影响主流程（自动降级为单账户）。
+    """
+    text = (raw or "").strip()
+    if not text:
+        return tuple()
+    try:
+        parsed = json.loads(text)
+    except (TypeError, ValueError) as exc:
+        logger.warning(
+            "INTRADAY_SUB_BOOKS_JSON is not valid JSON (%s); sub-book routing disabled.",
+            exc,
+        )
+        return tuple()
+    try:
+        from src.services.intraday_sub_book_router import normalize_sub_books
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.warning(
+            "Failed to import intraday_sub_book_router during config parsing: %s",
+            exc,
+        )
+        return tuple()
+    return normalize_sub_books(parsed)
 
 
 def canonicalize_llm_channel_protocol(value: Optional[str]) -> str:
@@ -397,6 +458,48 @@ def get_effective_agent_models_to_try(config: "Config") -> List[str]:
     return ordered_models
 
 
+def get_effective_agent_decision_ensemble_specs(config: "Config") -> List[Dict[str, Any]]:
+    """Return weighted decision-ensemble specs when explicitly enabled."""
+    if not getattr(config, "agent_decision_ensemble_enabled", False):
+        return []
+
+    raw_models = getattr(config, "agent_decision_ensemble_models", []) or []
+    raw_weights = getattr(config, "agent_decision_ensemble_weights", []) or []
+    if not raw_models or not raw_weights:
+        logger.warning(
+            "Decision ensemble enabled but models/weights are missing; falling back to single decision model"
+        )
+        return []
+
+    configured_router_models = set(
+        get_configured_llm_models(getattr(config, "llm_model_list", []) or [])
+    )
+
+    if len(raw_models) != len(raw_weights):
+        logger.warning(
+            "Decision ensemble models/weights length mismatch (%s vs %s); truncating to the shorter length",
+            len(raw_models),
+            len(raw_weights),
+        )
+
+    specs: List[Dict[str, Any]] = []
+    for raw_model, raw_weight in zip(raw_models, raw_weights):
+        normalized_model = normalize_agent_litellm_model(
+            str(raw_model).strip(),
+            configured_models=configured_router_models,
+        )
+        if not normalized_model:
+            continue
+        weight = float(raw_weight or 0.0)
+        if weight <= 0:
+            continue
+        specs.append({
+            "model": normalized_model,
+            "weight": weight,
+        })
+    return specs
+
+
 def setup_env(override: bool = False):
     """
     Initialize environment variables from .env file.
@@ -439,6 +542,11 @@ class Config:
     # === 数据源 API Token ===
     tushare_token: Optional[str] = None
     tickflow_api_key: Optional[str] = None
+    rqdata_enabled: bool = False
+    rqdata_username: Optional[str] = None
+    rqdata_password: Optional[str] = None
+    rqdata_priority: int = 1
+    rqdata_adjust_type: str = "pre"
     longbridge_app_key: Optional[str] = None
     longbridge_app_secret: Optional[str] = None
     longbridge_access_token: Optional[str] = None
@@ -450,6 +558,8 @@ class Config:
 
     # Unified temperature for all LLM calls (LLM_TEMPERATURE); legacy per-provider temps are fallback only
     llm_temperature: float = 0.7
+    analysis_max_output_tokens: int = 4096  # Default max tokens for one stock analysis response
+    agent_max_output_tokens: int = 3072  # Default max tokens for each agent completion/tool round
 
     # --- Multi-channel LLM config (new) ---
     # LITELLM_CONFIG: path to a standard litellm_config.yaml file (most powerful)
@@ -532,6 +642,9 @@ class Config:
     agent_deep_research_budget: int = 30000  # Max token budget for deep research
     agent_deep_research_timeout: int = 180  # Max seconds for /research command before returning timeout
     agent_memory_enabled: bool = False  # Enable memory & calibration system
+    agent_decision_ensemble_enabled: bool = False  # Enable weighted multi-model final decision voting
+    agent_decision_ensemble_models: List[str] = field(default_factory=list)
+    agent_decision_ensemble_weights: List[float] = field(default_factory=list)
     agent_skill_autoweight: bool = True  # Auto-weight skills by backtest performance
     agent_skill_routing: str = "auto"  # Skill routing: 'auto' (regime-based) or 'manual'
     agent_event_monitor_enabled: bool = False  # Enable periodic event-driven alert checks in schedule mode
@@ -590,9 +703,12 @@ class Config:
 
     # 单股推送模式：每分析完一只股票立即推送，而不是汇总后推送
     single_stock_notify: bool = False
+    notification_actionable_only: bool = True
+    intraday_push_mode: str = "report"
+    intraday_push_cooldown_minutes: int = 30
 
-    # 报告类型：simple(精简) 或 full(完整)
-    report_type: str = "simple"
+    # 报告类型：brief(3-5句轻量)、simple(单股正常)、full(完整)
+    report_type: str = "brief"
     report_language: str = "zh"
 
     # 仅分析结果摘要：true 时只推送汇总，不含个股详情（Issue #262）
@@ -667,6 +783,52 @@ class Config:
     market_review_enabled: bool = True        # 是否启用大盘复盘
     # 大盘复盘市场区域：cn(A股)、us(美股)、both(两者)，us 适合仅关注美股的用户
     market_review_region: str = "cn"
+    intraday_watch_scan_enabled: bool = True
+    intraday_watch_scan_interval_minutes: int = 10
+    intraday_hunter_enabled: bool = False
+    intraday_hunter_min_score: float = 0.55
+    intraday_hunter_include_news: bool = False
+    intraday_local_review_enabled: bool = False
+    intraday_local_review_litellm_model: str = ""
+    intraday_local_review_timeout_seconds: int = 45
+    intraday_local_review_max_output_tokens: int = 900
+    # Intraday LLM Veto (B 方案窄触发否决门；默认关闭)
+    intraday_llm_veto_enabled: bool = False
+    intraday_llm_veto_litellm_model: str = ""
+    intraday_llm_veto_timeout_seconds: int = 8
+    intraday_llm_veto_max_output_tokens: int = 256
+    intraday_llm_veto_daily_budget: int = 20
+    intraday_llm_veto_per_code_daily_limit: int = 1
+    intraday_position_monitor_enabled: bool = True
+    intraday_position_monitor_interval_minutes: int = 2
+    intraday_save_analysis_history: bool = False
+    # Overlay hedge/gate 参数保留给离线 overlay 反馈、实验与单测；
+    # 当前 live intraday final-buy 推送不再消费这组开关。
+    intraday_overlay_push_gate_enabled: bool = False
+    intraday_overlay_regime_mode: str = "v2"
+    intraday_overlay_hedge_profile: str = "bear_attack"
+    intraday_overlay_expectancy_mode: str = "defensive_only"
+    intraday_overlay_hedge_gate_mode: str = "weak_expectancy_or_target"
+    intraday_overlay_hedge_gate_expectancy_threshold: float = 0.35
+    intraday_overlay_hedge_gate_target_long_threshold: float = 0.12
+    # 盘中双/多子账本路由（与沙盒 replay_config_dual_pool_*_w55m.json 同源）。
+    # 默认关闭，打开后按 INTRADAY_SUB_BOOKS_JSON 把候选股票路由到对应的
+    # portfolio account_id，让 push_trade_action_service 按该账户自己的
+    # 可用现金与持仓算仓位建议。仅影响"提醒侧"，不自动下单。
+    intraday_sub_book_enabled: bool = False
+    intraday_sub_books_raw: str = ""
+    intraday_sub_books: Tuple[Tuple[str, int, frozenset], ...] = field(default_factory=tuple)
+    # 盘中最终买点的 post-confirmation proxy 口径。auto 表示：若当前开启
+    # sandbox-parity 多头主链（sub-book + stop monitor），则切到
+    # proxy_rank_topk_v1；否则回退到 proxy_hard。
+    intraday_proxy_review_mode: str = "auto"
+    intraday_proxy_min_score: float = 55.0
+    # 盘中 sandbox-parity 止盈止损监控：开启后对 intraday_sub_books 里的账本逐仓
+    # 按 tight_minus2 规则（-2% 硬止损 / +3.5% 保本 / +5% 锁利+1% / +10% 强锁+3%）
+    # + 交易日 >= max_hold 的 14:30+ 时间强退，推送带绝对数字的卖出指令。
+    # 仅推提醒、不自动下单。
+    intraday_stop_monitor_enabled: bool = False
+    intraday_max_hold_trading_days: int = 15
     # 交易日检查：默认启用，非交易日跳过执行；设为 false 或 --force-run 可强制执行（Issue #373）
     trading_day_check_enabled: bool = True
 
@@ -681,6 +843,7 @@ class Config:
     enable_eastmoney_patch: bool = False
     # 实时行情数据源优先级（逗号分隔）
     # 推荐顺序：tencent > akshare_sina > efinance > akshare_em > tushare
+    # - rqdata: 米筐 RQData，需 `RQDATA_ENABLED=true` + 安装 `rqdatac`
     # - tencent: 腾讯财经，有量比/换手率/市盈率等，单股查询稳定（推荐）
     # - akshare_sina: 新浪财经，基本行情稳定，但无量比
     # - efinance/akshare_em: 东财全量接口，数据最全但容易被封
@@ -712,6 +875,14 @@ class Config:
     portfolio_risk_stop_loss_near_ratio: float = 0.8
     portfolio_risk_lookback_days: int = 180
     portfolio_fx_update_enabled: bool = True
+    portfolio_sizing_single_position_limit_pct: float = 25.0
+    portfolio_sizing_total_exposure_limit_pct: float = 85.0
+
+    # === Trading discipline rollout ===
+    trading_discipline_rollout_mode: str = "classic"  # classic/logging_only/advisory_only
+    trading_watch_confirm_enabled: bool = False
+    trading_execution_gate_enabled: bool = False
+    trading_thesis_lifecycle_enabled: bool = False
 
     # Discord 机器人状态
     discord_bot_status: str = "A股智能分析 | /help"
@@ -733,6 +904,19 @@ class Config:
     webui_enabled: bool = False
     webui_host: str = "127.0.0.1"
     webui_port: int = 8000
+
+    # === Cloud Bridge / Quant Trade 风格协同执行器 ===
+    cloud_bridge_executor_enabled: bool = False
+    cloud_bridge_function_url: Optional[str] = None
+    cloud_bridge_bearer_token: Optional[str] = None
+    cloud_bridge_query_token: Optional[str] = None
+    cloud_bridge_command_token: Optional[str] = None
+    cloud_bridge_agent_enabled: bool = False
+    cloud_bridge_executor_poll_interval_seconds: int = 5
+    cloud_bridge_executor_heartbeat_interval_seconds: int = 30
+    cloud_bridge_executor_claim_limit: int = 1
+    cloud_bridge_executor_runtime_id: Optional[str] = None
+    cloud_bridge_executor_runtime_label: Optional[str] = None
     
     # === 机器人配置 ===
     bot_enabled: bool = True              # 是否启用机器人功能
@@ -769,6 +953,8 @@ class Config:
     _VALID_AGENT_ARCH = {"single", "multi"}
     _VALID_ORCHESTRATOR_MODES = {"quick", "standard", "full", "specialist"}
     _VALID_SKILL_ROUTING = {"auto", "manual"}
+    _VALID_INTRADAY_PUSH_MODES = {"report", "atomic"}
+    _VALID_TRADING_DISCIPLINE_ROLLOUT_MODES = {"classic", "logging_only", "advisory_only"}
     _WEBUI_RUNTIME_ENV_FILE_PRIORITY_KEYS = frozenset(
         {
             "STOCK_LIST",
@@ -807,6 +993,69 @@ class Config:
                 self.agent_skill_routing, self._VALID_SKILL_ROUTING,
             )
             object.__setattr__(self, "agent_skill_routing", "auto")
+        if self.agent_decision_ensemble_enabled:
+            if len(self.agent_decision_ensemble_models) < 2:
+                _log.warning(
+                    "AGENT_DECISION_ENSEMBLE_ENABLED=true but fewer than 2 models were configured; disabling ensemble"
+                )
+                object.__setattr__(self, "agent_decision_ensemble_enabled", False)
+            elif len(self.agent_decision_ensemble_models) != len(self.agent_decision_ensemble_weights):
+                _log.warning(
+                    "AGENT_DECISION_ENSEMBLE_MODELS / AGENT_DECISION_ENSEMBLE_WEIGHTS length mismatch; disabling ensemble"
+                )
+                object.__setattr__(self, "agent_decision_ensemble_enabled", False)
+        intraday_push_mode = (self.intraday_push_mode or "report").strip().lower()
+        if intraday_push_mode not in self._VALID_INTRADAY_PUSH_MODES:
+            _log.warning(
+                "Invalid INTRADAY_PUSH_MODE=%r, falling back to 'report'. Valid: %s",
+                self.intraday_push_mode,
+                self._VALID_INTRADAY_PUSH_MODES,
+            )
+            intraday_push_mode = "report"
+        object.__setattr__(self, "intraday_push_mode", intraday_push_mode)
+        hunter_min_score = float(self.intraday_hunter_min_score or 0.0)
+        if hunter_min_score < 0.0 or hunter_min_score > 1.0:
+            _log.warning(
+                "Invalid INTRADAY_HUNTER_MIN_SCORE=%r, clamping into [0.0, 1.0]",
+                self.intraday_hunter_min_score,
+            )
+            hunter_min_score = max(0.0, min(1.0, hunter_min_score))
+        object.__setattr__(self, "intraday_hunter_min_score", hunter_min_score)
+        local_review_model = (self.intraday_local_review_litellm_model or "").strip()
+        object.__setattr__(self, "intraday_local_review_litellm_model", local_review_model)
+        # Intraday LLM veto (B 方案) —— 校验 + 必要时强制禁用
+        veto_model = (self.intraday_llm_veto_litellm_model or "").strip()
+        object.__setattr__(self, "intraday_llm_veto_litellm_model", veto_model)
+        veto_timeout = int(self.intraday_llm_veto_timeout_seconds or 0)
+        if veto_timeout < 1:
+            veto_timeout = 1
+        object.__setattr__(self, "intraday_llm_veto_timeout_seconds", veto_timeout)
+        veto_max_tokens = int(self.intraday_llm_veto_max_output_tokens or 0)
+        if veto_max_tokens < 64:
+            veto_max_tokens = 64
+        object.__setattr__(self, "intraday_llm_veto_max_output_tokens", veto_max_tokens)
+        veto_budget = int(self.intraday_llm_veto_daily_budget or 0)
+        if veto_budget < 0:
+            veto_budget = 0
+        object.__setattr__(self, "intraday_llm_veto_daily_budget", veto_budget)
+        veto_per_code = int(self.intraday_llm_veto_per_code_daily_limit or 0)
+        if veto_per_code < 0:
+            veto_per_code = 0
+        object.__setattr__(self, "intraday_llm_veto_per_code_daily_limit", veto_per_code)
+        if self.intraday_llm_veto_enabled and not veto_model:
+            _log.warning(
+                "INTRADAY_LLM_VETO_ENABLED=true 但 INTRADAY_LLM_VETO_LITELLM_MODEL 为空，已强制禁用"
+            )
+            object.__setattr__(self, "intraday_llm_veto_enabled", False)
+        rollout_mode = (self.trading_discipline_rollout_mode or "classic").strip().lower().replace("-", "_")
+        if rollout_mode not in self._VALID_TRADING_DISCIPLINE_ROLLOUT_MODES:
+            _log.warning(
+                "Invalid TRADING_DISCIPLINE_ROLLOUT_MODE=%r, falling back to 'classic'. Valid: %s",
+                self.trading_discipline_rollout_mode,
+                self._VALID_TRADING_DISCIPLINE_ROLLOUT_MODES,
+            )
+            rollout_mode = "classic"
+        object.__setattr__(self, "trading_discipline_rollout_mode", rollout_mode)
 
     # 单例实例存储
     _instance: Optional['Config'] = None
@@ -889,11 +1138,7 @@ class Config:
             default='',
             prefer_env_file=True,
         )
-        stock_list = [
-            (c or "").strip().upper()
-            for c in stock_list_str.split(',')
-            if (c or "").strip()
-        ]
+        stock_list = parse_stock_list(stock_list_str)
         
         # 如果没有配置，使用默认的示例股票
         if not stock_list:
@@ -1112,12 +1357,35 @@ class Config:
             feishu_folder_token=os.getenv('FEISHU_FOLDER_TOKEN'),
             tushare_token=os.getenv('TUSHARE_TOKEN'),
             tickflow_api_key=os.getenv('TICKFLOW_API_KEY'),
+            rqdata_enabled=parse_env_bool(os.getenv('RQDATA_ENABLED'), False),
+            rqdata_username=os.getenv('RQDATA_USERNAME') or None,
+            rqdata_password=os.getenv('RQDATA_PASSWORD') or None,
+            rqdata_priority=parse_env_int(
+                os.getenv('RQDATA_PRIORITY'),
+                1,
+                field_name='RQDATA_PRIORITY',
+                minimum=-10,
+                maximum=99,
+            ),
+            rqdata_adjust_type=(os.getenv('RQDATA_ADJUST_TYPE') or 'pre').strip().lower() or 'pre',
             longbridge_app_key=os.getenv('LONGBRIDGE_APP_KEY') or None,
             longbridge_app_secret=os.getenv('LONGBRIDGE_APP_SECRET') or None,
             longbridge_access_token=os.getenv('LONGBRIDGE_ACCESS_TOKEN') or None,
             litellm_model=litellm_model,
             litellm_fallback_models=litellm_fallback_models,
             llm_temperature=resolve_unified_llm_temperature(litellm_model),
+            analysis_max_output_tokens=parse_env_int(
+                os.getenv('ANALYSIS_MAX_OUTPUT_TOKENS'),
+                4096,
+                field_name='ANALYSIS_MAX_OUTPUT_TOKENS',
+                minimum=256,
+            ),
+            agent_max_output_tokens=parse_env_int(
+                os.getenv('AGENT_MAX_OUTPUT_TOKENS'),
+                3072,
+                field_name='AGENT_MAX_OUTPUT_TOKENS',
+                minimum=256,
+            ),
             litellm_config_path=litellm_config_path,
             llm_models_source=llm_models_source,
             llm_channels=llm_channels,
@@ -1206,6 +1474,17 @@ class Config:
                 minimum=30,
             ),
             agent_memory_enabled=os.getenv('AGENT_MEMORY_ENABLED', 'false').lower() == 'true',
+            agent_decision_ensemble_enabled=parse_env_bool(
+                os.getenv('AGENT_DECISION_ENSEMBLE_ENABLED'),
+                False,
+            ),
+            agent_decision_ensemble_models=parse_env_csv(
+                os.getenv('AGENT_DECISION_ENSEMBLE_MODELS')
+            ),
+            agent_decision_ensemble_weights=parse_env_float_list(
+                os.getenv('AGENT_DECISION_ENSEMBLE_WEIGHTS'),
+                field_name='AGENT_DECISION_ENSEMBLE_WEIGHTS',
+            ),
             agent_skill_autoweight=(
                 os.getenv('AGENT_SKILL_AUTOWEIGHT')
                 or os.getenv('AGENT_STRATEGY_AUTOWEIGHT', 'true')
@@ -1255,6 +1534,17 @@ class Config:
             astrbot_url=os.getenv('ASTRBOT_URL'),
             astrbot_token=os.getenv('ASTRBOT_TOKEN'),
             single_stock_notify=os.getenv('SINGLE_STOCK_NOTIFY', 'false').lower() == 'true',
+            notification_actionable_only=parse_env_bool(
+                os.getenv('NOTIFICATION_ACTIONABLE_ONLY'),
+                default=True,
+            ),
+            intraday_push_mode=(os.getenv('INTRADAY_PUSH_MODE', 'report') or 'report').strip().lower(),
+            intraday_push_cooldown_minutes=parse_env_int(
+                os.getenv('INTRADAY_PUSH_COOLDOWN_MINUTES'),
+                30,
+                field_name='INTRADAY_PUSH_COOLDOWN_MINUTES',
+                minimum=0,
+            ),
             report_type=cls._parse_report_type(os.getenv('REPORT_TYPE', 'simple')),
             report_language=cls._parse_report_language(report_language_raw),
             report_summary_only=os.getenv('REPORT_SUMMARY_ONLY', 'false').lower() == 'true',
@@ -1332,10 +1622,179 @@ class Config:
             market_review_region=cls._parse_market_review_region(
                 os.getenv('MARKET_REVIEW_REGION', 'cn')
             ),
+            intraday_watch_scan_enabled=parse_env_bool(
+                os.getenv('INTRADAY_WATCH_SCAN_ENABLED'),
+                default=True,
+            ),
+            intraday_watch_scan_interval_minutes=parse_env_int(
+                os.getenv('INTRADAY_WATCH_SCAN_INTERVAL_MINUTES'),
+                10,
+                field_name='INTRADAY_WATCH_SCAN_INTERVAL_MINUTES',
+                minimum=1,
+            ),
+            intraday_hunter_enabled=parse_env_bool(
+                os.getenv('INTRADAY_HUNTER_ENABLED'),
+                default=False,
+            ),
+            intraday_hunter_min_score=parse_env_float(
+                os.getenv('INTRADAY_HUNTER_MIN_SCORE'),
+                0.55,
+                field_name='INTRADAY_HUNTER_MIN_SCORE',
+                minimum=0.0,
+            ),
+            intraday_hunter_include_news=parse_env_bool(
+                os.getenv('INTRADAY_HUNTER_INCLUDE_NEWS'),
+                default=False,
+            ),
+            intraday_local_review_enabled=parse_env_bool(
+                os.getenv('INTRADAY_LOCAL_REVIEW_ENABLED'),
+                default=False,
+            ),
+            intraday_local_review_litellm_model=(
+                os.getenv('INTRADAY_LOCAL_REVIEW_LITELLM_MODEL', '') or ''
+            ).strip(),
+            intraday_local_review_timeout_seconds=parse_env_int(
+                os.getenv('INTRADAY_LOCAL_REVIEW_TIMEOUT_SECONDS'),
+                45,
+                field_name='INTRADAY_LOCAL_REVIEW_TIMEOUT_SECONDS',
+                minimum=1,
+            ),
+            intraday_local_review_max_output_tokens=parse_env_int(
+                os.getenv('INTRADAY_LOCAL_REVIEW_MAX_OUTPUT_TOKENS'),
+                900,
+                field_name='INTRADAY_LOCAL_REVIEW_MAX_OUTPUT_TOKENS',
+                minimum=128,
+            ),
+            intraday_llm_veto_enabled=parse_env_bool(
+                os.getenv('INTRADAY_LLM_VETO_ENABLED'),
+                default=False,
+            ),
+            intraday_llm_veto_litellm_model=(
+                os.getenv('INTRADAY_LLM_VETO_LITELLM_MODEL', '') or ''
+            ).strip(),
+            intraday_llm_veto_timeout_seconds=parse_env_int(
+                os.getenv('INTRADAY_LLM_VETO_TIMEOUT_SECONDS'),
+                8,
+                field_name='INTRADAY_LLM_VETO_TIMEOUT_SECONDS',
+                minimum=1,
+            ),
+            intraday_llm_veto_max_output_tokens=parse_env_int(
+                os.getenv('INTRADAY_LLM_VETO_MAX_OUTPUT_TOKENS'),
+                256,
+                field_name='INTRADAY_LLM_VETO_MAX_OUTPUT_TOKENS',
+                minimum=64,
+            ),
+            intraday_llm_veto_daily_budget=parse_env_int(
+                os.getenv('INTRADAY_LLM_VETO_DAILY_BUDGET'),
+                20,
+                field_name='INTRADAY_LLM_VETO_DAILY_BUDGET',
+                minimum=0,
+            ),
+            intraday_llm_veto_per_code_daily_limit=parse_env_int(
+                os.getenv('INTRADAY_LLM_VETO_PER_CODE_DAILY_LIMIT'),
+                1,
+                field_name='INTRADAY_LLM_VETO_PER_CODE_DAILY_LIMIT',
+                minimum=0,
+            ),
+            intraday_position_monitor_enabled=parse_env_bool(
+                os.getenv('INTRADAY_POSITION_MONITOR_ENABLED'),
+                default=True,
+            ),
+            intraday_position_monitor_interval_minutes=parse_env_int(
+                os.getenv('INTRADAY_POSITION_MONITOR_INTERVAL_MINUTES'),
+                2,
+                field_name='INTRADAY_POSITION_MONITOR_INTERVAL_MINUTES',
+                minimum=1,
+            ),
+            intraday_save_analysis_history=parse_env_bool(
+                os.getenv('INTRADAY_SAVE_ANALYSIS_HISTORY'),
+                default=False,
+            ),
+            intraday_overlay_push_gate_enabled=parse_env_bool(
+                os.getenv('INTRADAY_OVERLAY_PUSH_GATE_ENABLED'),
+                default=False,
+            ),
+            intraday_overlay_regime_mode=(
+                os.getenv('INTRADAY_OVERLAY_REGIME_MODE', 'v2') or 'v2'
+            ).strip(),
+            intraday_overlay_hedge_profile=(
+                os.getenv('INTRADAY_OVERLAY_HEDGE_PROFILE', 'bear_attack') or 'bear_attack'
+            ).strip(),
+            intraday_overlay_expectancy_mode=(
+                os.getenv('INTRADAY_OVERLAY_EXPECTANCY_MODE', 'defensive_only') or 'defensive_only'
+            ).strip(),
+            intraday_overlay_hedge_gate_mode=(
+                os.getenv('INTRADAY_OVERLAY_HEDGE_GATE_MODE', 'weak_expectancy_or_target') or 'weak_expectancy_or_target'
+            ).strip(),
+            intraday_overlay_hedge_gate_expectancy_threshold=parse_env_float(
+                os.getenv('INTRADAY_OVERLAY_HEDGE_GATE_EXPECTANCY_THRESHOLD'),
+                0.35,
+                field_name='INTRADAY_OVERLAY_HEDGE_GATE_EXPECTANCY_THRESHOLD',
+                minimum=0.0,
+            ),
+            intraday_overlay_hedge_gate_target_long_threshold=parse_env_float(
+                os.getenv('INTRADAY_OVERLAY_HEDGE_GATE_TARGET_LONG_THRESHOLD'),
+                0.12,
+                field_name='INTRADAY_OVERLAY_HEDGE_GATE_TARGET_LONG_THRESHOLD',
+                minimum=0.0,
+            ),
+            intraday_sub_book_enabled=parse_env_bool(
+                os.getenv('INTRADAY_SUB_BOOK_ENABLED'),
+                default=False,
+            ),
+            intraday_sub_books_raw=(os.getenv('INTRADAY_SUB_BOOKS_JSON') or '').strip(),
+            intraday_sub_books=_parse_intraday_sub_books(os.getenv('INTRADAY_SUB_BOOKS_JSON')),
+            intraday_proxy_review_mode=(
+                os.getenv('INTRADAY_PROXY_REVIEW_MODE', 'auto') or 'auto'
+            ).strip(),
+            intraday_proxy_min_score=parse_env_float(
+                os.getenv('INTRADAY_PROXY_MIN_SCORE'),
+                55.0,
+                field_name='INTRADAY_PROXY_MIN_SCORE',
+                minimum=0.0,
+            ),
+            intraday_stop_monitor_enabled=parse_env_bool(
+                os.getenv('INTRADAY_STOP_MONITOR_ENABLED'),
+                default=False,
+            ),
+            intraday_max_hold_trading_days=parse_env_int(
+                os.getenv('INTRADAY_MAX_HOLD_TRADING_DAYS'),
+                15,
+                field_name='INTRADAY_MAX_HOLD_TRADING_DAYS',
+                minimum=1,
+                maximum=9999,
+            ),
             trading_day_check_enabled=os.getenv('TRADING_DAY_CHECK_ENABLED', 'true').lower() != 'false',
             webui_enabled=os.getenv('WEBUI_ENABLED', 'false').lower() == 'true',
             webui_host=os.getenv('WEBUI_HOST', '127.0.0.1'),
             webui_port=parse_env_int(os.getenv('WEBUI_PORT'), 8000, field_name='WEBUI_PORT', minimum=1, maximum=65535),
+            cloud_bridge_executor_enabled=os.getenv('CLOUD_BRIDGE_EXECUTOR_ENABLED', 'false').lower() == 'true',
+            cloud_bridge_function_url=(os.getenv('CLOUD_BRIDGE_FUNCTION_URL') or '').strip() or None,
+            cloud_bridge_bearer_token=(os.getenv('CLOUD_BRIDGE_BEARER_TOKEN') or '').strip() or None,
+            cloud_bridge_query_token=(os.getenv('CLOUD_BRIDGE_QUERY_TOKEN') or '').strip() or None,
+            cloud_bridge_command_token=(os.getenv('CLOUD_BRIDGE_COMMAND_TOKEN') or '').strip() or None,
+            cloud_bridge_agent_enabled=os.getenv('CLOUD_BRIDGE_AGENT_ENABLED', 'false').lower() == 'true',
+            cloud_bridge_executor_poll_interval_seconds=parse_env_int(
+                os.getenv('CLOUD_BRIDGE_EXECUTOR_POLL_INTERVAL_SECONDS'),
+                5,
+                field_name='CLOUD_BRIDGE_EXECUTOR_POLL_INTERVAL_SECONDS',
+                minimum=1,
+            ),
+            cloud_bridge_executor_heartbeat_interval_seconds=parse_env_int(
+                os.getenv('CLOUD_BRIDGE_EXECUTOR_HEARTBEAT_INTERVAL_SECONDS'),
+                30,
+                field_name='CLOUD_BRIDGE_EXECUTOR_HEARTBEAT_INTERVAL_SECONDS',
+                minimum=5,
+            ),
+            cloud_bridge_executor_claim_limit=parse_env_int(
+                os.getenv('CLOUD_BRIDGE_EXECUTOR_CLAIM_LIMIT'),
+                1,
+                field_name='CLOUD_BRIDGE_EXECUTOR_CLAIM_LIMIT',
+                minimum=1,
+                maximum=10,
+            ),
+            cloud_bridge_executor_runtime_id=(os.getenv('CLOUD_BRIDGE_EXECUTOR_RUNTIME_ID') or '').strip() or None,
+            cloud_bridge_executor_runtime_label=(os.getenv('CLOUD_BRIDGE_EXECUTOR_RUNTIME_LABEL') or '').strip() or None,
             # 机器人配置
             bot_enabled=os.getenv('BOT_ENABLED', 'true').lower() == 'true',
             bot_command_prefix=os.getenv('BOT_COMMAND_PREFIX', '/'),
@@ -1431,7 +1890,37 @@ class Config:
                 field_name='PORTFOLIO_RISK_LOOKBACK_DAYS',
                 minimum=1,
             ),
-            portfolio_fx_update_enabled=os.getenv('PORTFOLIO_FX_UPDATE_ENABLED', 'true').lower() == 'true'
+            portfolio_fx_update_enabled=os.getenv('PORTFOLIO_FX_UPDATE_ENABLED', 'true').lower() == 'true',
+            portfolio_sizing_single_position_limit_pct=parse_env_float(
+                os.getenv('PORTFOLIO_SIZING_SINGLE_POSITION_LIMIT_PCT'),
+                25.0,
+                field_name='PORTFOLIO_SIZING_SINGLE_POSITION_LIMIT_PCT',
+                minimum=0.0,
+            ),
+            portfolio_sizing_total_exposure_limit_pct=parse_env_float(
+                os.getenv('PORTFOLIO_SIZING_TOTAL_EXPOSURE_LIMIT_PCT'),
+                85.0,
+                field_name='PORTFOLIO_SIZING_TOTAL_EXPOSURE_LIMIT_PCT',
+                minimum=0.0,
+            ),
+            trading_discipline_rollout_mode=(
+                (os.getenv('TRADING_DISCIPLINE_ROLLOUT_MODE', 'classic') or 'classic')
+                .strip()
+                .lower()
+                .replace('-', '_')
+            ),
+            trading_watch_confirm_enabled=parse_env_bool(
+                os.getenv('TRADING_WATCH_CONFIRM_ENABLED'),
+                default=False,
+            ),
+            trading_execution_gate_enabled=parse_env_bool(
+                os.getenv('TRADING_EXECUTION_GATE_ENABLED'),
+                default=False,
+            ),
+            trading_thesis_lifecycle_enabled=parse_env_bool(
+                os.getenv('TRADING_THESIS_LIFECYCLE_ENABLED'),
+                default=False,
+            )
         )
     
     @classmethod
@@ -1870,11 +2359,10 @@ class Config:
     @classmethod
     def _resolve_realtime_source_priority(cls) -> str:
         """
-        Resolve realtime source priority with automatic tushare injection.
+        Resolve realtime source priority with automatic paid-source injection.
 
-        When TUSHARE_TOKEN is configured but REALTIME_SOURCE_PRIORITY is not
-        explicitly set, automatically prepend 'tushare' to the default priority
-        so that the paid data source is utilized for realtime quotes as well.
+        When paid realtime sources are configured but REALTIME_SOURCE_PRIORITY is
+        not explicitly set, automatically prepend them to the default priority.
         """
         explicit = os.getenv('REALTIME_SOURCE_PRIORITY')
         default_priority = 'tencent,akshare_sina,efinance,akshare_em'
@@ -1883,15 +2371,39 @@ class Config:
             # User explicitly set priority, respect it
             return explicit
 
+        tickflow_api_key = os.getenv('TICKFLOW_API_KEY', '').strip()
         tushare_token = os.getenv('TUSHARE_TOKEN', '').strip()
+        rqdata_enabled = parse_env_bool(os.getenv('RQDATA_ENABLED'), False)
+        rqdata_username = os.getenv('RQDATA_USERNAME', '').strip()
+        rqdata_password = os.getenv('RQDATA_PASSWORD', '').strip()
+
+        resolved_sources = []
+        auto_sources = []
+
+        if rqdata_enabled and rqdata_username and rqdata_password:
+            resolved_sources.append('rqdata')
+            auto_sources.append('rqdata')
+
+        if tickflow_api_key:
+            resolved_sources.append('tickflow')
+            auto_sources.append('tickflow')
+
         if tushare_token:
-            # Token configured but no explicit priority override
-            # Prepend tushare so the paid source is tried first
+            resolved_sources.append('tushare')
+            auto_sources.append('tushare')
+
+        if auto_sources:
+            resolved_sources.extend(default_priority.split(','))
+            deduped_sources = []
+            for source in resolved_sources:
+                normalized_source = source.strip()
+                if normalized_source and normalized_source not in deduped_sources:
+                    deduped_sources.append(normalized_source)
             import logging
             logger = logging.getLogger(__name__)
-            resolved = f'tushare,{default_priority}'
+            resolved = ','.join(deduped_sources)
             logger.info(
-                f"TUSHARE_TOKEN detected, auto-injecting tushare into realtime priority: {resolved}"
+                f"Paid realtime source(s) detected ({', '.join(auto_sources)}), auto-injecting into realtime priority: {resolved}"
             )
             return resolved
 
@@ -1967,11 +2479,7 @@ class Config:
         if not stock_list_str:
             stock_list_str = os.getenv('STOCK_LIST', '')
 
-        stock_list = [
-            (c or "").strip().upper()
-            for c in stock_list_str.split(',')
-            if (c or "").strip()
-        ]
+        stock_list = parse_stock_list(stock_list_str)
 
         if not stock_list:
             stock_list = ['000001']
@@ -2038,6 +2546,23 @@ class Config:
                 severity="info",
                 message="未配置 Tushare Token，将使用其他数据源",
                 field="TUSHARE_TOKEN",
+            ))
+
+        if (
+            self.trading_discipline_rollout_mode == "classic"
+            and (
+                self.trading_watch_confirm_enabled
+                or self.trading_execution_gate_enabled
+                or self.trading_thesis_lifecycle_enabled
+            )
+        ):
+            issues.append(ConfigIssue(
+                severity="warning",
+                message=(
+                    "已启用交易纪律层子开关，但 TRADING_DISCIPLINE_ROLLOUT_MODE 仍为 classic；"
+                    "当前只会保留经典分析路径，请同步切换 rollout mode。"
+                ),
+                field="TRADING_DISCIPLINE_ROLLOUT_MODE",
             ))
 
         # --- LLM availability ---
@@ -2185,6 +2710,24 @@ class Config:
                 severity="warning",
                 message="未配置通知渠道，将不发送推送通知",
                 field="WECHAT_WEBHOOK_URL",
+            ))
+
+        cloud_bridge_configured = any([
+            self.cloud_bridge_executor_enabled,
+            self.cloud_bridge_agent_enabled,
+            bool((self.cloud_bridge_function_url or "").strip()),
+            bool((self.cloud_bridge_bearer_token or "").strip()),
+            bool((self.cloud_bridge_query_token or "").strip()),
+            bool((self.cloud_bridge_command_token or "").strip()),
+        ])
+        if cloud_bridge_configured:
+            issues.append(ConfigIssue(
+                severity="warning",
+                message=(
+                    "检测到 CLOUD_BRIDGE_* 配置，但 Cloud Bridge / CloudBase 静态桥接链路已停用；"
+                    "当前版本统一使用 direct-fastapi，这些配置将被忽略。"
+                ),
+                field="CLOUD_BRIDGE_EXECUTOR_ENABLED",
             ))
 
         has_feishu_app_id = bool((self.feishu_app_id or "").strip())

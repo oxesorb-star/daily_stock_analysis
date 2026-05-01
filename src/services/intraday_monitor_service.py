@@ -6,6 +6,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import logging
+import math
 import os
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -30,6 +31,19 @@ from src.services.intraday_timeframe_confirmation import IntradayTimeframeConfir
 from src.services.portfolio_service import PortfolioService
 
 logger = logging.getLogger(__name__)
+
+
+INTRADAY_PROXY_REVIEW_MODE_DEFAULT = "auto"
+INTRADAY_PROXY_MIN_SCORE_DEFAULT = 55.0
+INTRADAY_PROXY_RANK_TOPK_ENTRY_CAPITAL_PCT = 25.0
+INTRADAY_PROXY_RANK_TOPK_MAX_TOTAL_EXPOSURE_PCT = 80.0
+_SUPPORTED_INTRADAY_PROXY_REVIEW_MODES = {
+    "off",
+    "proxy_soft",
+    "proxy_hard",
+    "proxy_band_v1",
+    "proxy_rank_topk_v1",
+}
 
 
 def _intraday_llm_path_disabled() -> bool:
@@ -587,43 +601,80 @@ def _is_final_buy_watch_state(discipline: Optional[Dict[str, Any]]) -> bool:
     return gate_status == "open" and watch_status == "confirmed"
 
 
-def _apply_post_confirmation_proxy_veto(result: AnalysisResult) -> Optional[str]:
-    """Apply the frozen-baseline proxy_hard@55 veto on a rule-only result.
+def _format_intraday_proxy_review_label(mode: str, min_score: float) -> str:
+    score_value = float(min_score)
+    score_text = (
+        str(int(score_value))
+        if score_value.is_integer()
+        else f"{score_value:.2f}".rstrip("0").rstrip(".")
+    )
+    return f"{mode}@{score_text}"
 
-    Must be called **after** ``_apply_intraday_timeframe_confirmation`` so the
-    ``quality_15m`` / ``timing_5m`` dicts are present in
-    ``result.trading_discipline['intraday_timeframe_confirmation']``.
 
-    Returns None when the result passes (or when inputs are missing and we
-    fail-open), or a reason string when the result should be suppressed.
-    Also annotates ``result.agent_metadata['intraday_rule_only']`` with the
-    proxy score/decision for audit.
-    """
+def _resolve_intraday_proxy_review_settings(config: Optional[Any]) -> Tuple[str, float]:
+    raw_mode = str(
+        getattr(config, "intraday_proxy_review_mode", INTRADAY_PROXY_REVIEW_MODE_DEFAULT)
+        or INTRADAY_PROXY_REVIEW_MODE_DEFAULT
+    ).strip().lower()
+
+    if raw_mode == "auto":
+        if bool(getattr(config, "intraday_sub_book_enabled", False)) and bool(
+            getattr(config, "intraday_stop_monitor_enabled", False)
+        ):
+            mode = "proxy_rank_topk_v1"
+        else:
+            mode = "proxy_hard"
+    else:
+        mode = raw_mode
+
+    if mode not in _SUPPORTED_INTRADAY_PROXY_REVIEW_MODES:
+        logger.warning(
+            "[IntradayWatch] 未知 INTRADAY_PROXY_REVIEW_MODE=%r，回退到 auto",
+            raw_mode,
+        )
+        return _resolve_intraday_proxy_review_settings(None)
+
+    min_score = _to_float(
+        getattr(config, "intraday_proxy_min_score", INTRADAY_PROXY_MIN_SCORE_DEFAULT)
+    )
+    if min_score is None or min_score <= 0:
+        min_score = INTRADAY_PROXY_MIN_SCORE_DEFAULT
+    return mode, float(min_score)
+
+
+def _evaluate_post_confirmation_proxy_gate(
+    result: AnalysisResult,
+    *,
+    mode: str,
+    min_score: float,
+) -> Tuple[Optional[Any], Optional[str]]:
+    """Evaluate the post-confirmation rule proxy and annotate the result."""
     discipline = getattr(result, "trading_discipline", None) or {}
     if not isinstance(discipline, dict):
-        return None
+        return None, None
     confirmation = discipline.get("intraday_timeframe_confirmation")
     if not isinstance(confirmation, dict):
-        return None
+        return None, None
     quality_15m = confirmation.get("quality_15m") or {}
     timing_5m = confirmation.get("timing_5m") or {}
     if not isinstance(quality_15m, dict) or not isinstance(timing_5m, dict):
-        return None
+        return None, None
 
     agent_meta = getattr(result, "agent_metadata", None) or {}
     rule_only_meta = agent_meta.get("intraday_rule_only") if isinstance(agent_meta, dict) else None
     if not isinstance(rule_only_meta, dict):
-        return None
+        return None, None
+
+    trend_status = str(rule_only_meta.get("trend_status") or "").strip()
+    volume_status = str(rule_only_meta.get("volume_status") or "").strip()
 
     fact_bundle: Dict[str, Any] = {
         "trend": {
-            # proxy gate reads signal_score / bias_ma5 / trend_status /
-            # volume_status from fact_bundle.trend; we carry those from the
-            # prefilter snapshot through rule_only_meta.
             "signal_score": rule_only_meta.get("signal_score") or 0.0,
+            "trend_status": trend_status,
+            "volume_status": volume_status,
         },
     }
-    # Recover fuller trend fields from dashboard if available.
     dashboard = getattr(result, "dashboard", None) or {}
     data_perspective = (
         dashboard.get("data_perspective") if isinstance(dashboard, dict) else {}
@@ -640,24 +691,25 @@ def _apply_post_confirmation_proxy_veto(result: AnalysisResult) -> Optional[str]
         "actionable": rule_only_meta.get("actionable", True),
     }
 
+    mode_label = _format_intraday_proxy_review_label(mode, min_score)
     try:
         proxy = IntradayRuleProxyGate.evaluate(
             fact_bundle=fact_bundle,
             hunter_decision=hunter_decision,
             quality_15m=quality_15m,
             timing_5m=timing_5m,
-            mode="proxy_hard",
-            min_score=55.0,
+            mode=mode,
+            min_score=min_score,
         )
     except Exception as exc:  # pragma: no cover - fail-open
         logger.warning(
-            "[IntradayWatch] %s proxy_hard@55 evaluate 异常，fail-open：%s",
+            "[IntradayWatch] %s %s evaluate 异常，fail-open：%s",
             getattr(result, "code", "?"),
+            mode_label,
             exc,
         )
-        return None
+        return None, None
 
-    # Annotate for audit.
     rule_only_meta["post_confirmation_proxy"] = {
         "mode": proxy.mode,
         "score": proxy.score,
@@ -669,8 +721,98 @@ def _apply_post_confirmation_proxy_veto(result: AnalysisResult) -> Optional[str]
     result.agent_metadata = agent_meta
 
     if proxy.passed:
-        return None
-    return f"proxy_hard@55 score={proxy.score:.1f} reason={proxy.reason}"
+        return proxy, None
+
+    signal_score = _to_float(rule_only_meta.get("signal_score"))
+    normalized_score = _to_float(rule_only_meta.get("normalized_score"))
+    bias_ma5 = _to_float(fact_bundle["trend"].get("bias_ma5"))
+    quality = str(quality_15m.get("quality") or "").strip() or "unknown"
+    timing = str(timing_5m.get("timing") or "").strip() or "unknown"
+    signal_score_text = "unavailable" if signal_score is None else f"{signal_score:.1f}"
+    normalized_score_text = (
+        "unavailable" if normalized_score is None else f"{normalized_score:.4f}"
+    )
+    bias_ma5_text = "unavailable" if bias_ma5 is None else f"{bias_ma5:.4f}"
+    trend_status_text = trend_status or "unknown"
+    volume_status_text = volume_status or "unknown"
+    return proxy, (
+        f"{mode_label} score={proxy.score:.1f} reason={proxy.reason} "
+        f"signal_score={signal_score_text} normalized_score={normalized_score_text} "
+        f"trend_status={trend_status_text} volume_status={volume_status_text} "
+        f"quality_15m={quality} timing_5m={timing} bias_ma5={bias_ma5_text}"
+    )
+
+
+def _intraday_proxy_rank_topk_limit_for_snapshot(snapshot: Optional[Dict[str, Any]]) -> int:
+    default_limit = int(
+        math.ceil(
+            INTRADAY_PROXY_RANK_TOPK_MAX_TOTAL_EXPOSURE_PCT
+            / INTRADAY_PROXY_RANK_TOPK_ENTRY_CAPITAL_PCT
+        )
+    )
+    if not isinstance(snapshot, dict):
+        return default_limit
+
+    total_equity = _to_float(snapshot.get("total_equity")) or 0.0
+    total_market_value = _to_float(snapshot.get("total_market_value")) or 0.0
+    if total_equity <= 0:
+        return default_limit
+
+    current_exposure_pct = (total_market_value / total_equity) * 100.0
+    remaining_exposure_pct = max(
+        0.0,
+        INTRADAY_PROXY_RANK_TOPK_MAX_TOTAL_EXPOSURE_PCT - current_exposure_pct,
+    )
+    if remaining_exposure_pct <= 0:
+        return 0
+    return max(
+        1,
+        int(
+            math.ceil(
+                remaining_exposure_pct / INTRADAY_PROXY_RANK_TOPK_ENTRY_CAPITAL_PCT
+            )
+        ),
+    )
+
+
+def _apply_post_confirmation_proxy_veto(result: AnalysisResult) -> Optional[str]:
+    """Apply the frozen-baseline proxy_hard@55 veto on a rule-only result.
+
+    Must be called **after** ``_apply_intraday_timeframe_confirmation`` so the
+    ``quality_15m`` / ``timing_5m`` dicts are present in
+    ``result.trading_discipline['intraday_timeframe_confirmation']``.
+
+    Returns None when the result passes (or when inputs are missing and we
+    fail-open), or a reason string when the result should be suppressed.
+    Also annotates ``result.agent_metadata['intraday_rule_only']`` with the
+    proxy score/decision for audit.
+    """
+    _proxy, veto_reason = _evaluate_post_confirmation_proxy_gate(
+        result,
+        mode="proxy_hard",
+        min_score=55.0,
+    )
+    return veto_reason
+
+
+def _get_post_confirmation_proxy_summary(
+    result: AnalysisResult,
+) -> Tuple[Optional[float], str]:
+    agent_meta = getattr(result, "agent_metadata", None) or {}
+    if not isinstance(agent_meta, dict):
+        return None, "unavailable"
+
+    rule_only_meta = agent_meta.get("intraday_rule_only")
+    if not isinstance(rule_only_meta, dict):
+        return None, "unavailable"
+
+    proxy_meta = rule_only_meta.get("post_confirmation_proxy")
+    if not isinstance(proxy_meta, dict):
+        return None, "unavailable"
+
+    score = _to_float(proxy_meta.get("score"))
+    reason = str(proxy_meta.get("reason") or "").strip() or "unknown"
+    return score, reason
 
 
 def _push_intraday_watch_atomic_alerts(
@@ -682,12 +824,73 @@ def _push_intraday_watch_atomic_alerts(
 ) -> int:
     sent_count = 0
     now = current_time or datetime.now()
+    try:
+        cfg = Config.get_instance()
+    except Exception:
+        cfg = None
+
+    sandbox_parity = bool(getattr(cfg, "intraday_stop_monitor_enabled", False))
+    proxy_review_mode, proxy_min_score = _resolve_intraday_proxy_review_settings(cfg)
+    summary = {
+        "candidates": 0,
+        "non_actionable": 0,
+        "ignored_add_reduce": 0,
+        "held_position": 0,
+        "exposure_cap": 0,
+        "proxy_veto": 0,
+        "proxy_rank_skipped": 0,
+        "observe_only": 0,
+        "cooldown_or_duplicate": 0,
+        "send_failed": 0,
+    }
+    ranked_buy_candidates: List[Dict[str, Any]] = []
+
+    def _dispatch_ready_intraday_watch_signal(bundle: Dict[str, Any]) -> None:
+        nonlocal sent_count
+        result = bundle["result"]
+        action = bundle["action"]
+        cooldown_key = bundle["cooldown_key"]
+        state_key = bundle["state_key"]
+        signal_id = bundle["signal_id"]
+        thesis_id = bundle["thesis_id"]
+        source_query_id = bundle["source_query_id"]
+        payload_hash = bundle["payload_hash"]
+        first_seen_at = bundle["first_seen_at"]
+        current_status = bundle["current_status"]
+
+        message = NotificationBuilder.build_intraday_signal_alert(result, action=action)
+        if notifier.send(message, email_stock_codes=[result.code]):
+            mark_sent = getattr(notifier, "mark_sent_with_cooldown", None)
+            if callable(mark_sent):
+                mark_sent(cooldown_key, current_time=now)
+            _upsert_persistent_intraday_state(
+                notifier,
+                state_key=state_key,
+                event_type="watch_signal",
+                cooldown_key=cooldown_key,
+                stock_code=result.code,
+                signal_id=signal_id or None,
+                thesis_id=thesis_id,
+                action_or_trigger=action or "signal",
+                watch_confirm_status=current_status or None,
+                source_query_id=source_query_id,
+                payload_hash=payload_hash,
+                first_seen_at=first_seen_at,
+                last_seen_at=now,
+                last_sent_at=now,
+            )
+            sent_count += 1
+        else:
+            summary["send_failed"] += 1
+
     for result in results:
         if not isinstance(result, AnalysisResult) or not getattr(result, "success", False):
             continue
+        summary["candidates"] += 1
 
         should_push = getattr(notifier, "should_push_result", None)
         if callable(should_push) and not should_push(result):
+            summary["non_actionable"] += 1
             logger.info(
                 "[IntradayWatch] %s 当前为非 actionable 结论，跳过原子推送",
                 result.code,
@@ -699,19 +902,13 @@ def _push_intraday_watch_atomic_alerts(
         if callable(get_action):
             action = get_action(result)
 
-        try:
-            _cfg = Config.get_instance()
-            _sandbox_parity = bool(getattr(_cfg, "intraday_stop_monitor_enabled", False))
-        except Exception:
-            _cfg = None
-            _sandbox_parity = False
-
         # Sandbox-parity: 主系统与沙盒 replay_config_dual_pool_*_w55m.json 对齐后，
         # 只保留单次入场 (buy) 与单次退出 (sell) 的绝对动作；加仓 / 减仓属于
         # "模糊建议"，交由 intraday_stop_monitor_service 的 tight_minus2 止盈止损
         # 统一管理退出节奏。生产只推"买入 X 股"与止损/止盈触发的"卖出 X 股"。
         if action in {"add", "reduce"}:
-            if _sandbox_parity:
+            if sandbox_parity:
+                summary["ignored_add_reduce"] += 1
                 logger.info(
                     "[IntradayWatch] %s action=%s 已在 sandbox-parity 模式下忽略（只推 buy/sell 绝对操作）",
                     result.code,
@@ -737,8 +934,11 @@ def _push_intraday_watch_atomic_alerts(
         #      `total_market_value >= total_equity × 80%` 时直接拒入。
         #      这是沙盒从 ~1000 confirm → 数百 buy 的最后一档降维，主系统
         #      此前完全没有这一层，导致 watchlist 在满仓附近仍然刷屏推送。
+        _account_id: Optional[int] = None
+        _routed_book_name: str = ""
+        _snapshot: Optional[Dict[str, Any]] = None
         if action in {"buy", "add"}:
-            if _sandbox_parity:
+            if sandbox_parity:
                 try:
                     from src.services.push_trade_action_service import (
                         DEFAULT_PUSH_ACCOUNT_ID,
@@ -749,10 +949,10 @@ def _push_intraday_watch_atomic_alerts(
                     _routed_book_name: str = ""
                     try:
                         from src.services.intraday_sub_book_router import resolve_sub_book_for
-                        if getattr(_cfg, "intraday_sub_book_enabled", False):
+                        if getattr(cfg, "intraday_sub_book_enabled", False):
                             _matched = resolve_sub_book_for(
                                 result.code,
-                                sub_books=getattr(_cfg, "intraday_sub_books", ()) or (),
+                                sub_books=getattr(cfg, "intraday_sub_books", ()) or (),
                             )
                             if _matched:
                                 _routed_account_id = int(_matched.get("account_id"))
@@ -773,6 +973,7 @@ def _push_intraday_watch_atomic_alerts(
                     _snapshot = None
                     _held = 0.0
                 if _held > 0:
+                    summary["held_position"] += 1
                     logger.info(
                         "[IntradayWatch] %s 已持有 %s 股（book=%s, account_id=%s），sandbox-parity 模式下跳过买入侧推送（单次入场语义，退出由 stop monitor 接管）",
                         result.code,
@@ -783,7 +984,7 @@ def _push_intraday_watch_atomic_alerts(
                     continue
 
                 # 组合层 exposure cap（沙盒 max_total_exposure_pct=80 冻结基线）
-                if isinstance(_snapshot, dict):
+                if isinstance(_snapshot, dict) and proxy_review_mode != "proxy_rank_topk_v1":
                     try:
                         _total_equity = float(_snapshot.get("total_equity") or 0.0)
                         _total_mv = float(_snapshot.get("total_market_value") or 0.0)
@@ -792,6 +993,7 @@ def _push_intraday_watch_atomic_alerts(
                         _total_mv = 0.0
                     _cap = _total_equity * 0.80
                     if _total_equity > 0 and (_cap - _total_mv) <= 0:
+                        summary["exposure_cap"] += 1
                         logger.info(
                             "[IntradayWatch] %s sandbox-parity 组合暴露已达 80%%（book=%s, account_id=%s, mv=%.2f / equity=%.2f），拒入买入推送",
                             result.code,
@@ -813,9 +1015,10 @@ def _push_intraday_watch_atomic_alerts(
             )
 
             # Phase 3 Wave 5: rule-only path applies the verified baseline
-            # proxy_hard@55 veto *after* timeframe confirmation so quality_15m
-            # / timing_5m are populated. Matches the frozen dual-pool baseline
-            # (hunter_min_score=0.55 + proxy_hard + min_score=55).
+            # post-confirmation proxy review *after* timeframe confirmation so
+            # quality_15m / timing_5m are populated. In sandbox-parity long-only
+            # mode this can resolve to proxy_rank_topk_v1; legacy single-account
+            # mode falls back to proxy_hard@55.
             agent_meta = getattr(result, "agent_metadata", None) or {}
             rule_only_meta = (
                 agent_meta.get("intraday_rule_only")
@@ -823,11 +1026,17 @@ def _push_intraday_watch_atomic_alerts(
                 else None
             )
             if isinstance(rule_only_meta, dict):
-                veto_reason = _apply_post_confirmation_proxy_veto(result)
+                _proxy_result, veto_reason = _evaluate_post_confirmation_proxy_gate(
+                    result,
+                    mode=proxy_review_mode,
+                    min_score=proxy_min_score,
+                )
                 if veto_reason is not None:
+                    summary["proxy_veto"] += 1
                     logger.info(
-                        "[IntradayWatch] %s rule-only 路径被 proxy_hard@55 否决，不推送：%s",
+                        "[IntradayWatch] %s rule-only 候选未通过 %s 终审，不推送：%s",
                         result.code,
+                        _format_intraday_proxy_review_label(proxy_review_mode, proxy_min_score),
                         veto_reason,
                     )
                     continue
@@ -858,15 +1067,63 @@ def _push_intraday_watch_atomic_alerts(
         state_key = signal_id or cooldown_key
         current_status = str(discipline.get("watch_confirm_status") or "").strip().lower()
         payload_hash = _build_intraday_watch_payload_hash(result, discipline, action=action)
+        proxy_score, proxy_reason = _get_post_confirmation_proxy_summary(result)
 
-        if _sandbox_parity and action == "buy" and not _is_final_buy_watch_state(discipline):
-            logger.info(
-                "[IntradayWatch] %s sandbox-parity 仅推最终买入，当前 gate=%s watch=%s，跳过观察态提醒",
-                result.code,
-                str(discipline.get("gate_status") or "-").strip() or "-",
-                current_status or "-",
-            )
+        if sandbox_parity and action == "buy" and not _is_final_buy_watch_state(discipline):
+            summary["observe_only"] += 1
+            if proxy_score is None:
+                logger.info(
+                    "[IntradayWatch] %s 尚未达到 sandbox-parity 最终买点（要求 gate=open 且 watch=confirmed），当前 gate=%s watch=%s，proxy_score=unavailable，跳过观察态提醒",
+                    result.code,
+                    str(discipline.get("gate_status") or "-").strip() or "-",
+                    current_status or "-",
+                )
+            else:
+                logger.info(
+                    "[IntradayWatch] %s 尚未达到 sandbox-parity 最终买点（要求 gate=open 且 watch=confirmed），当前 gate=%s watch=%s，proxy_score=%.1f reason=%s，跳过观察态提醒",
+                    result.code,
+                    str(discipline.get("gate_status") or "-").strip() or "-",
+                    current_status or "-",
+                    proxy_score,
+                    proxy_reason,
+                )
             continue
+
+        if sandbox_parity and action == "buy":
+            if proxy_score is None:
+                if proxy_review_mode == "proxy_rank_topk_v1":
+                    logger.info(
+                        "[IntradayWatch] %s 已达到 sandbox-parity 最终买点，gate=%s watch=%s，proxy_score=unavailable，进入 proxy_rank_topk_v1 候选池等待本轮终排",
+                        result.code,
+                        str(discipline.get("gate_status") or "-").strip() or "-",
+                        current_status or "-",
+                    )
+                else:
+                    logger.info(
+                        "[IntradayWatch] %s 已达到 sandbox-parity 最终买点，gate=%s watch=%s，proxy_score=unavailable，准备发送最终买入提醒",
+                        result.code,
+                        str(discipline.get("gate_status") or "-").strip() or "-",
+                        current_status or "-",
+                    )
+            else:
+                if proxy_review_mode == "proxy_rank_topk_v1":
+                    logger.info(
+                        "[IntradayWatch] %s 已达到 sandbox-parity 最终买点，gate=%s watch=%s，proxy_score=%.1f reason=%s，进入 proxy_rank_topk_v1 候选池等待本轮终排",
+                        result.code,
+                        str(discipline.get("gate_status") or "-").strip() or "-",
+                        current_status or "-",
+                        proxy_score,
+                        proxy_reason,
+                    )
+                else:
+                    logger.info(
+                        "[IntradayWatch] %s 已达到 sandbox-parity 最终买点，gate=%s watch=%s，proxy_score=%.1f reason=%s，准备发送最终买入提醒",
+                        result.code,
+                        str(discipline.get("gate_status") or "-").strip() or "-",
+                        current_status or "-",
+                        proxy_score,
+                        proxy_reason,
+                    )
 
         if signal_id and (previous_state is None or previous_state.get("state_key") != state_key):
             previous_state = _get_persistent_intraday_state(notifier, state_key=state_key)
@@ -899,9 +1156,11 @@ def _push_intraday_watch_atomic_alerts(
         should_send_cooldown = getattr(notifier, "should_send_with_cooldown", None)
         if send_watch_signal is None:
             if callable(should_send_cooldown) and not should_send_cooldown(cooldown_key, current_time=now):
+                summary["cooldown_or_duplicate"] += 1
                 logger.info("[IntradayWatch] %s 命中冷却窗口，跳过重复提醒", result.code)
                 continue
         elif not send_watch_signal:
+            summary["cooldown_or_duplicate"] += 1
             logger.info(
                 "[IntradayWatch] %s 同一 signal_id=%s 当前仍为 %s，跳过重复提醒",
                 result.code,
@@ -911,6 +1170,7 @@ def _push_intraday_watch_atomic_alerts(
             continue
         else:
             if callable(should_send_cooldown) and not should_send_cooldown(cooldown_key, current_time=now):
+                summary["cooldown_or_duplicate"] += 1
                 logger.info(
                     "[IntradayWatch] %s signal_id=%s 命中冷却窗口，跳过重复提醒",
                     result.code,
@@ -918,31 +1178,131 @@ def _push_intraday_watch_atomic_alerts(
                 )
                 continue
 
-        message = NotificationBuilder.build_intraday_signal_alert(result, action=action)
-        if notifier.send(message, email_stock_codes=[result.code]):
-            mark_sent = getattr(notifier, "mark_sent_with_cooldown", None)
-            if callable(mark_sent):
-                # Always stamp cooldown after a successful send so the
-                # defense-in-depth gate above can throttle the next scan.
-                mark_sent(cooldown_key, current_time=now)
-            if send_watch_signal is not None:
-                _upsert_persistent_intraday_state(
-                    notifier,
-                    state_key=state_key,
-                    event_type="watch_signal",
-                    cooldown_key=cooldown_key,
-                    stock_code=result.code,
-                    signal_id=signal_id or None,
-                    thesis_id=thesis_id,
-                    action_or_trigger=action or "signal",
-                    watch_confirm_status=current_status or None,
-                    source_query_id=source_query_id,
-                    payload_hash=payload_hash,
-                    first_seen_at=first_seen_at,
-                    last_seen_at=now,
-                    last_sent_at=now,
+        dispatch_bundle = {
+            "result": result,
+            "action": action,
+            "cooldown_key": cooldown_key,
+            "state_key": state_key,
+            "signal_id": signal_id,
+            "thesis_id": thesis_id,
+            "source_query_id": source_query_id,
+            "payload_hash": payload_hash,
+            "first_seen_at": first_seen_at,
+            "current_status": current_status,
+        }
+
+        if action == "buy" and proxy_review_mode == "proxy_rank_topk_v1":
+            agent_meta = getattr(result, "agent_metadata", None) or {}
+            rule_only_meta = (
+                agent_meta.get("intraday_rule_only") if isinstance(agent_meta, dict) else None
+            )
+            ranked_buy_candidates.append(
+                {
+                    **dispatch_bundle,
+                    "account_id": _account_id,
+                    "book_name": _routed_book_name or "default",
+                    "snapshot": _snapshot,
+                    "proxy_score": float(proxy_score or 0.0),
+                    "normalized_score": float(
+                        (rule_only_meta or {}).get("normalized_score") or 0.0
+                    ),
+                    "priority": str((rule_only_meta or {}).get("priority") or "").strip().lower(),
+                }
+            )
+            continue
+
+        _dispatch_ready_intraday_watch_signal(dispatch_bundle)
+
+    if ranked_buy_candidates:
+        grouped_candidates: Dict[Tuple[Optional[int], str], List[Dict[str, Any]]] = {}
+        for candidate in ranked_buy_candidates:
+            key = (
+                candidate.get("account_id"),
+                str(candidate.get("book_name") or "default"),
+            )
+            grouped_candidates.setdefault(key, []).append(candidate)
+
+        for (account_id, book_name), candidates in grouped_candidates.items():
+            rank_slots = _intraday_proxy_rank_topk_limit_for_snapshot(
+                candidates[0].get("snapshot") if candidates else None
+            )
+            candidates.sort(
+                key=lambda item: (
+                    float(item.get("proxy_score") or 0.0),
+                    float(item.get("normalized_score") or 0.0),
+                    1 if item.get("priority") == "high" else 0,
+                ),
+                reverse=True,
+            )
+
+            if rank_slots <= 0:
+                summary["exposure_cap"] += len(candidates)
+                for candidate in candidates:
+                    result = candidate["result"]
+                    logger.info(
+                        "[IntradayWatch] %s book=%s account_id=%s proxy_rank_topk_v1 当前无剩余暴露槽位，跳过最终买入提醒",
+                        result.code,
+                        book_name,
+                        account_id or "-",
+                    )
+                continue
+
+            selected = candidates[:rank_slots]
+            suppressed = candidates[rank_slots:]
+            logger.info(
+                "[IntradayWatch] book=%s account_id=%s proxy_rank_topk_v1 候选=%d，slots=%d，入选=%d，抑制=%d",
+                book_name,
+                account_id or "-",
+                len(candidates),
+                rank_slots,
+                len(selected),
+                len(suppressed),
+            )
+
+            for index, candidate in enumerate(selected, start=1):
+                result = candidate["result"]
+                logger.info(
+                    "[IntradayWatch] %s book=%s proxy_rank_topk_v1 入选 top-k（rank=%d/%d，score=%.1f，normalized=%.4f，priority=%s），发送最终买入提醒",
+                    result.code,
+                    book_name,
+                    index,
+                    len(candidates),
+                    float(candidate.get("proxy_score") or 0.0),
+                    float(candidate.get("normalized_score") or 0.0),
+                    str(candidate.get("priority") or "-") or "-",
                 )
-            sent_count += 1
+                _dispatch_ready_intraday_watch_signal(candidate)
+
+            for index, candidate in enumerate(suppressed, start=rank_slots + 1):
+                summary["proxy_rank_skipped"] += 1
+                result = candidate["result"]
+                logger.info(
+                    "[IntradayWatch] %s book=%s proxy_rank_topk_v1 未入选 top-k（rank=%d/%d，slots=%d，score=%.1f，normalized=%.4f，priority=%s），跳过最终买入提醒",
+                    result.code,
+                    book_name,
+                    index,
+                    len(candidates),
+                    rank_slots,
+                    float(candidate.get("proxy_score") or 0.0),
+                    float(candidate.get("normalized_score") or 0.0),
+                    str(candidate.get("priority") or "-") or "-",
+                )
+
+    if summary["candidates"] > 0:
+        logger.info(
+            "[IntradayWatch] atomic 推送汇总：候选=%d，已推送=%d，proxy终审否决=%d，rank抑制=%d，观察态跳过=%d，已持仓跳过=%d，暴露上限跳过=%d，冷却/重复=%d，非actionable=%d，sandbox忽略add/reduce=%d，发送失败=%d",
+            summary["candidates"],
+            sent_count,
+            summary["proxy_veto"],
+            summary["proxy_rank_skipped"],
+            summary["observe_only"],
+            summary["held_position"],
+            summary["exposure_cap"],
+            summary["cooldown_or_duplicate"],
+            summary["non_actionable"],
+            summary["ignored_add_reduce"],
+            summary["send_failed"],
+        )
 
     return sent_count
 
