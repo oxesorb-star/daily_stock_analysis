@@ -1,14 +1,14 @@
 # 系统运行时逻辑讲解 v1（Rule-only 审计视角）
 
-本文围绕 **Phase 3 Wave 1-5 完成之后的当前代码状态** 描述从进程启动到盘中推送的完整链路，仅讲"现在实际运行的是什么"，不讲历史方案。作为自检依据，全程对照的是已冻结的两套基线：`dual_pool_52pct_20260418`（1y TickFlow，+52.05%）与 `dual_pool_2024_27pct_20260419`（2024 Baostock OOS，+26.85%）。
+本文围绕 **Phase 3 Wave 1-5 完成之后的当前代码状态** 描述从进程启动到盘中推送的完整链路，仅讲"现在实际运行的是什么"，不讲历史方案。作为当前默认对照，全程对照的是 [data/baselines/dual_pool_rank_topk_v1_4y_to_20260430_20260506.json](../data/baselines/dual_pool_rank_topk_v1_4y_to_20260430_20260506.json) 这份已冻结的 rank-top-k 4y 基线：long-only `54.31%`，overlay 参考 `70.8%`。旧 `52.05/26.85/59.92` 文档只保留作历史档案，不再作为当前默认口径。
 
-**当前结论（2026-04-20 刷新，Wave 5 已接入）**：盘中 watch 扫描在默认环境（`INTRADAY_DISABLE_LLM_PATH=true`）下**完全不调 LLM**——预筛、完整分析、推送前最终否决全部由规则链承担，参数与两套冻结基线一致（`hunter_min_score=0.55` + `proxy_hard` + `min_score=55` + `tight_minus2` + `max_hold_trading_days=8` 交易日 + `decision_interval_bars=2` bar ≈ 10 分钟决策间隔）。每日复盘（market_review）仍保留 LLM，不在本轮 scope。
+**当前结论（2026-05-08 刷新）**：盘中 watch 扫描在默认环境（`INTRADAY_DISABLE_LLM_PATH=true`）下**完全不调 LLM**——预筛、完整分析、推送前最终否决全部由规则链承担；在当前本地 `.env`（`INTRADAY_SUB_BOOK_ENABLED=true` 且 `INTRADAY_STOP_MONITOR_ENABLED=true`）下，`INTRADAY_PROXY_REVIEW_MODE=auto` 会解析为 `proxy_rank_topk_v1@55`，只对已经到达 soft-confirm 最终买点的候选做子账本内 top-k 终排：`watch=ready/confirmed` 且 `timing_5m=favorable/neutral/chase_risk` 可进排序，`wait_pullback` 与 session risk 仍保持观察。`intraday_watch_scan` 现在固定保持 10 分钟节拍，按各市场开盘后的 `xx:00/10/20/30/40/50` 边界启动，休盘、午休和收盘后由 scheduler 运行条件保持待机；schedule 启动时会先拉取上一完整交易日分钟线，给首轮盘中确认做准备。每日复盘（market_review）仍保留 LLM，不在本轮 scope。
 
 **T+1 说明**：`max_hold_trading_days=8` 是"**交易日**"，不是 5m bar；[src/services/intraday_replay_service.py](../src/services/intraday_replay_service.py) 顶部注释明确 "The replay enforces A-share T+1: a stock bought on a given trading date cannot [be sold same day]"，入场后最早 T+1 交易日开盘才可退出，持仓窗口约 ≈ 10 个自然日。`decision_interval_bars=2`（每 10 分钟一次决策）只影响 ticks 粒度，不影响 T+1 锁仓。
 
 相关文档：
-- [docs/baseline-factor-groups-v1.md](./baseline-factor-groups-v1.md) — 因子组 v1 口径（已冻结）
-- [docs/baseline-hypothesis-v1.md](./baseline-hypothesis-v1.md) — F1-F6 一句话假设
+- [docs/baseline-factor-groups-v1.md](./baseline-factor-groups-v1.md) — legacy 1y/2024 基线因子拆解（历史参考，非当前默认基线）
+- [docs/baseline-hypothesis-v1.md](./baseline-hypothesis-v1.md) — legacy F1-F6 一句话假设（历史参考）
 - [docs/intraday-rule-only-migration-plan-v1.md](./intraday-rule-only-migration-plan-v1.md) — 盘中去 LLM 目标架构
 
 ---
@@ -47,7 +47,7 @@
 
 1. **每日分析** `run_full_analysis`：按 `SCHEDULE_TIMES`（如 `09:00,15:30`）触发；每次跑之前 `config.refresh_stock_list()` 热加载 `.env` 里的 `STOCK_LIST`。
 2. **盘中持仓监控** `intraday_position_monitor_task`（依赖 `intraday_position_monitor_enabled=true`）：每 `INTRADAY_POSITION_MONITOR_INTERVAL_MINUTES`（默认 2 分钟）跑一次；先执行 `run_intraday_position_monitor_once` 做 legacy 静态 `stop_loss_price / take_profit_price` 巡检，但命中 `INTRADAY_SUB_BOOKS_JSON` 的 sandbox-parity 子账本会自动跳过；随后再执行 [intraday_stop_monitor_service.py](../src/services/intraday_stop_monitor_service.py) 处理 tight_minus2 + max_hold 的动态卖点。
-3. **盘中 watch 扫描** `intraday_watch_scan_task`（依赖 `intraday_watch_scan_enabled=true`）：每 `INTRADAY_WATCH_SCAN_INTERVAL_MINUTES`（默认 10 分钟）跑一次 → `run_intraday_watch_scan_once` → 本文第 5 节的主链路。
+3. **盘中 watch 扫描** `intraday_watch_scan_task`（依赖 `intraday_watch_scan_enabled=true`）：schedule 启动时先执行上一完整交易日分钟线准备；随后固定每 10 分钟按开盘时间后的墙钟边界启动一次，默认对齐 `xx:00/10/20/30/40/50`，受 scheduler 30 秒轮询粒度影响实际触发会有秒级偏移；若当前没有任何自选股所属市场处于连续竞价时段，scheduler 只推进检查点并保持待机，不进入 `run_intraday_watch_scan_once` → 本文第 5 节的主链路。
 
 三条任务相互独立、各自节拍、互不阻塞；`is_market_session_active()` 在各 task 内部做"交易时段过滤"，非交易时段直接 return。
 
@@ -113,7 +113,7 @@ snapshot 缺失时**fail-closed**（log warning + 返回 None），绝不偷偷�
 
 ### 5.4 多周期确认（post-analysis）
 
-[IntradayTimeframeConf，rmationService](../src/services/intraday_timeframe_confirmation.py) 对 rule-only `AnalysisResult` 照常生效，对 `buy/add` 动作算 `confirmed_breakout / bull_trap / entry_ready / open_noise` 等，并把 `quality_15m / timing_5m` 附回 `result.trading_discipline["intraday_timeframe_confirmation"]`（Wave 5 在 `confirm()` 里用 `setdefault` 暴露，供 §5.5 使用）。当前冻结口径下，`60m` 与 `15m` 已对齐且 `5m` 没有 session risk 时，`timing_5m=neutral` 也按 `confirmed` 处理，用来避免把冻结基线里本该成交的 final-buy 误压回 `ready`。
+[IntradayTimeframeConf，rmationService](../src/services/intraday_timeframe_confirmation.py) 对 rule-only `AnalysisResult` 照常生效，对 `buy/add` 动作算 `confirmed_breakout / bull_trap / entry_ready / open_noise` 等，并把 `quality_15m / timing_5m` 附回 `result.trading_discipline["intraday_timeframe_confirmation"]`（Wave 5 在 `confirm()` 里用 `setdefault` 暴露，供 §5.5 使用）。当前 live 迁入 soft-confirm 口径：`60m` 与 `15m` 已对齐后，`timing_5m=favorable/neutral/chase_risk` 都允许进入 final-buy 排序；`wait_pullback`、`open_noise`、`tail_risk`、`limit_chase_risk` 等仍不进入最终买点。
 
 ### 5.5 推送前最终 proxy 终排（Wave 5 新增，主系统多头链默认 rank top-k）
 
@@ -121,7 +121,7 @@ snapshot 缺失时**fail-closed**（log warning + 返回 None），绝不偷偷�
 - 从 `result.trading_discipline["intraday_timeframe_confirmation"]` 读 `quality_15m / timing_5m`；从 `agent_metadata.intraday_rule_only` 读 `signal_score / normalized_score / signal_side / actionable`；从 `dashboard.data_perspective.price_position` 读 `bias_ma5`；拼出最小 fact_bundle + hunter_decision。
 - live 读取 `INTRADAY_PROXY_REVIEW_MODE`；默认 `auto`。当且仅当主系统多头链同时开启 `INTRADAY_SUB_BOOK_ENABLED=true` 与 `INTRADAY_STOP_MONITOR_ENABLED=true` 时，`auto` 会解析成 `proxy_rank_topk_v1`，否则回退到 `proxy_hard`。
 - 调 `IntradayRuleProxyGate.evaluate(..., mode=resolved_mode, min_score=55.0)`。若 resolved_mode 是 `proxy_hard` / `proxy_soft` / `proxy_band_v1`，行为与沙盒同名模式一致；若是 `proxy_rank_topk_v1`，则这一层只打分不 veto。
-- `proxy_rank_topk_v1` 下，atomic push 会先把同一轮已到 `confirmed + open` 的最终买点按子账本分组，再按 `proxy_score / normalized_score / priority` 排序，只放行各自 top-k；top-k 上限仍按沙盒冻结的 `80% / 25%` 口径换算，并结合该账本当前快照的剩余暴露槽位。
+- `proxy_rank_topk_v1` 下，atomic push 会先把同一轮已到 soft-confirm 最终买点的候选按子账本分组，再按 `proxy_score / normalized_score / priority` 排序，只放行各自 top-k；soft-confirm 口径为 `watch=ready/confirmed` 且 `timing_5m=favorable/neutral/chase_risk`，继续排除 `wait_pullback`；top-k 上限仍按沙盒冻结的 `80% / 25%` 口径换算，并结合该账本当前快照的剩余暴露槽位。
 - 无论结果如何，`agent_metadata.intraday_rule_only.post_confirmation_proxy = {mode, score, passed, downgraded, reason}` 回写作为审计证据。
 
 这次迁移的边界仍然只覆盖双池多头 final-buy 主链；overlay / hedge、多空叠加和自动下单依旧不在生产侧接入范围内。
@@ -129,6 +129,7 @@ snapshot 缺失时**fail-closed**（log warning + 返回 None），绝不偷偷�
 ### 5.6 推送 & 子账本
 
 - `NotificationBuilder` 组装原子提醒，`push_trade_action_service.compute_trade_action` 给出建议股数，`intraday_sub_book_router` 把建议路由到对应子账本（`pro30_book` / `styleC30_book`）独立快照。
+- 买入侧金额优先按该子账本快照的 `total_equity × single_position_limit_pct` 计算单笔目标，再同时受 `available_cash_to_buy` 与 `remaining_exposure_amount` 约束；在当前默认口径下就是每本账按 **25% 权益口袋** 给出建议，而不是简单按剩余现金的 25% 缩水。
 - `INTRADAY_STOP_MONITOR_ENABLED=true` 时 `add/reduce` 级别的模糊建议被 [intraday_stop_monitor_service](../src/services/intraday_stop_monitor_service.py) 接管（tight_minus2 + max_hold=8 的时间强退），atomic 推送跳过以避免双推；命中 `intraday_sub_books` 的账户也会从 legacy 静态 `stop_loss_price / take_profit_price` 巡检里跳过，避免两套卖点同时发消息。
 - 飞书里显示的 `current_price` 来自 `result.current_price`，它直接取自 realtime quote；分钟线只用于 `_augment_historical_with_realtime()` 重新计算均线/趋势因子，不是飞书价格字段的直接来源。
 
@@ -151,7 +152,7 @@ snapshot 缺失时**fail-closed**（log warning + 返回 None），绝不偷偷�
 | 2 | [intraday_rule_execution_gate.py](../src/services/intraday_rule_execution_gate.py) | `Hunter + RuleProxyGate` 复合门，单一 `evaluate()` 出口 | ✅ Wave 5 接入 `_prefilter_intraday_watch_candidates` |
 | 3 | [scripts/smoke_live_llm_path_killed.py](../scripts/smoke_live_llm_path_killed.py) | 离线 mock live 证明 kill-switch 可达两个分支 | — |
 | 4 | `RuleExecutionGateConfig.skip_proxy: bool = False` + 短路分支 | prefilter 阶段跳过 proxy，proxy 推迟到推送前 | ✅ Wave 5 启用 |
-| 5 | [intraday_rule_only_analyzer.py](../src/services/intraday_rule_only_analyzer.py) + `pipeline.process_single_stock(rule_only=True)` + `_evaluate_post_confirmation_proxy_gate` + `confirm()` 暴露 quality/timing | 盘中完整分析不调 LLM，推送前按 resolved proxy mode 终审；当前主系统多头链默认是 `proxy_rank_topk_v1` | ✅ 已接入 live，默认生效 |
+| 5 | [intraday_rule_only_analyzer.py](../src/services/intraday_rule_only_analyzer.py) + `pipeline.process_single_stock(rule_only=True)` + `_evaluate_post_confirmation_proxy_gate` + `confirm()` 暴露 quality/timing | 盘中完整分析不调 LLM，推送前按 resolved proxy mode 终审；当前主系统多头链默认是 `proxy_rank_topk_v1` + soft-confirm final-buy | ✅ 已接入 live，默认生效 |
 
 `docs/baseline-factor-groups-v1.md` 在 2026-04-20 冻结为 **5 alpha + 1 risk**；Phase 1-A/1-B/1-C 已完成，Phase 2-A/2-B 规格到位但**尚未**进入消融复跑。
 
@@ -165,9 +166,9 @@ snapshot 缺失时**fail-closed**（log warning + 返回 None），绝不偷偷�
 | `INTRADAY_DISABLE_LLM_PATH` env 解析 10 组 | `scripts/smoke_intraday_disable_llm_path.py` | 全绿 |
 | Live kill-switch 两条分支可达 | `scripts/smoke_live_llm_path_killed.py` | env=true 不调 LLM / env=false 触达 LocalReview 构造器 |
 | **Wave 5 完整去 LLM 链路 4 步验证** | `scripts/smoke_intraday_rule_only_path.py` | prefilter 登记 rule_execution_decision ✓ / rule_only AnalysisResult 合成 ✓ / 强样本 proxy=79.6 pass ✓ / 弱样本 proxy=32.0 reject ✓ / patch `GeminiAnalyzer` 为 AssertionError 证明不被实例化 ✓ |
-| **IntradayMonitorService 回归单测** | `pytest tests/test_intraday_monitor_service.py -q` | **12 passed**（新增 `test_prefilter_uses_rule_execution_gate_when_llm_path_disabled` / `test_rule_only_analyzer_builds_result_without_llm` / `test_post_confirmation_proxy_veto_rejects_bull_trap`） |
-| 52.05% baseline 三方互证 | `scripts/decompose_baseline_factors.py --strict` | `overall_pass=True` EXIT=0 |
-| 26.85% baseline 三方互证 | `scripts/decompose_baseline_factors.py --strict` | `overall_pass=True` EXIT=0 |
+| **IntradayMonitorService 回归单测** | `pytest tests/test_intraday_monitor_service.py -q` | 覆盖 ready+chase_risk soft-confirm 进入 rank-top-k、ready+wait_pullback 仍观察、子账本 top-k 与日志口径 |
+| 当前 rank baseline 真源 | `data/baselines/dual_pool_rank_topk_v1_4y_to_20260430_20260506.json` + `data/bt_output_mf/summary_baseline_4y_to_20260430_proxy_rank_topk_v1.json` | long-only `54.31%`，selected overlay `70.8%` |
+| 当前 soft-confirm 迁移 run | `rerun_hunter_rule_only_proxy_rank_topk_v1_soft_confirm_4y_to_20260430_{pro30,styleC30}_20260507` | long-only `63.99% / 1739 trades`，已迁入 live final-buy |
 
 ## 9. 当前链路已知边界（非 bug，属于"尚未做"）
 
@@ -182,9 +183,9 @@ snapshot 缺失时**fail-closed**（log warning + 返回 None），绝不偷偷�
 **结论：参数与现行链路一致时，预期可以拿到正收益，但上限会被冻结基线的退出规则锁住，不会拿到全部的 beta。**
 
 客观依据：
-- 两套冻结基线分别为 1y TickFlow **+52.05%** 与 2024 Baostock OOS **+26.85%**——2024 A 股前半年震荡、后半年快速切换到上行区间，OOS 收益率正说明基线对"震荡转上行"区段能稳定捕获。
-- 多头型因子（F1 趋势 MA 对齐 + bias_ma5、F3 15m/5m 量价确认、F4 proxy_hard@55）在上行趋势下命中率明显高于震荡；Hunter 的 `priority` 配合 `normalized ≥ 0.55` 会让选股在多头阶段 actionable 密度上升。
-- 推送前的 proxy_hard@55 否决会过滤 bull_trap / 盘口 noise，慢牛阶段这两类信号占比自然下降，通过率上升，相比震荡市更有利。
+- 当前默认冻结基线是 rank-top-k 4y long-only **54.31%**，且同窗 overlay 参考达到 **70.8%**；`data/baselines/ablation_matrix_v2_rank_topk_results.md` 里的同窗 control 也显示 hard/off/band 都落后于 rank，说明这条链在较长窗口里具备稳定正收益能力。
+- 多头型因子（F1 趋势 MA 对齐 + bias_ma5、F3 15m/5m 量价确认、F4 proxy_score 排序）在上行趋势下命中率明显高于震荡；Hunter 的 `priority` 配合 `normalized ≥ 0.55` 会让选股在多头阶段 actionable 密度上升。
+- 当前默认的 `proxy_rank_topk_v1` 终排会优先保留高质量候选，并把 bull_trap / 盘口 noise 压到排序尾部；若回退到 legacy 单账户链，才会重新落回 `proxy_hard@55` 一刀切否决。
 
 需要注意的结构性损耗：
 - **tight_minus2 止损 + max_hold_trading_days=8（交易日，约两个自然周）**：A 股 T+1 已由 [intraday_replay_service.py](../src/services/intraday_replay_service.py) 顶部注释显式强制；入场在 bar t 则最早在 T+1 交易日才可退出。慢牛中频繁的"小回抽→tight_minus2 触发"会把一段连贯行情切成多段短线，累积收益 < buy-and-hold；但 max_hold 上限本身 ≈ 两周，不会强行"秒出"。
@@ -195,7 +196,7 @@ snapshot 缺失时**fail-closed**（log warning + 返回 None），绝不偷偷�
 量化预期（基于两基线外推，非 forward-test）：
 - **慢牛场景**（指数年化 15-25%，板块轮动温和）：链路预期年化正收益，区间大致落在基线 OOS 的 **+20% 到 +40% 量级**；相对指数可能跑平或小幅跑输，但回撤控制显著优于纯 beta（tight_minus2 的主要价值）。
 - **极端强势单边慢牛**（极少数板块拉升 > 50%）：**正收益但明显跑输**——退出规则会反复截断，alpha 被吃掉一部分；若要更贴近 beta，需要在池选择或 max_hold 层做独立调整，属于 Phase 2-A 消融矩阵议题，不应临时改冻结基线参数。
-- **慢牛转震荡**：正收益优势扩大，这是两套冻结基线最擅长的阶段，proxy_hard@55 的过滤价值最大化。
+- **慢牛转震荡**：正收益优势扩大，这是当前 rank 基线最擅长的阶段，proxy_score 终排与 top-k 容量约束的价值最大化。
 
 一句话总结：**冻结基线是"趋势确认 + 紧止损"风格，慢牛赚稳不赚尽**；若想在慢牛里追求更高弹性，改动应该走 Phase 2-A 消融（F6 退出规则 / F2 池选择）而不是回退到 LLM。
 

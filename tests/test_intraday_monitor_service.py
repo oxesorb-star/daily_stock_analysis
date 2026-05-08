@@ -15,6 +15,8 @@ from tests.litellm_stub import ensure_litellm_stub
 ensure_litellm_stub()
 
 from src.services.intraday_monitor_service import (
+    _is_final_buy_watch_state,
+    prepare_intraday_watch_scan_startup_data,
     run_intraday_position_monitor_once,
     run_intraday_watch_scan_once,
 )
@@ -148,6 +150,36 @@ class _DummyNotifier:
 
 
 class TestIntradayMonitorService(unittest.TestCase):
+    def test_final_buy_watch_state_accepts_soft_confirm_timing(self):
+        self.assertTrue(
+            _is_final_buy_watch_state(
+                {
+                    "gate_status": "caution",
+                    "watch_confirm_status": "ready",
+                    "intraday_timeframe_confirmation": {
+                        "watch_status": "ready",
+                        "gate_status": "caution",
+                        "quality_15m": {"quality": "confirmed_breakout"},
+                        "timing_5m": {"timing": "chase_risk", "available": True},
+                    },
+                }
+            )
+        )
+        self.assertFalse(
+            _is_final_buy_watch_state(
+                {
+                    "gate_status": "caution",
+                    "watch_confirm_status": "ready",
+                    "intraday_timeframe_confirmation": {
+                        "watch_status": "ready",
+                        "gate_status": "caution",
+                        "quality_15m": {"quality": "confirmed_breakout"},
+                        "timing_5m": {"timing": "wait_pullback", "available": True},
+                    },
+                }
+            )
+        )
+
     def test_watch_scan_filters_inactive_markets_and_disables_history_outputs(self):
         config = SimpleNamespace(
             intraday_watch_scan_enabled=True,
@@ -157,6 +189,7 @@ class TestIntradayMonitorService(unittest.TestCase):
             refresh_stock_list=lambda: None,
             single_stock_notify=False,
             max_workers=3,
+            trading_watch_confirm_enabled=False,
         )
         args = SimpleNamespace(no_notify=False, no_context_snapshot=False, workers=2)
         notifier = _DummyNotifier()
@@ -191,6 +224,92 @@ class TestIntradayMonitorService(unittest.TestCase):
             send_notification=True,
             merge_notification=False,
         )
+
+    def test_watch_scan_runs_previous_session_data_check_before_cn_session(self):
+        from src.services import intraday_monitor_service as monitor_module
+
+        monitor_module._INTRADAY_PREMARKET_DATA_CHECKS.clear()
+        config = SimpleNamespace(
+            intraday_watch_scan_enabled=True,
+            intraday_save_analysis_history=False,
+            intraday_push_mode="report",
+            stock_list=["600519"],
+            refresh_stock_list=lambda: None,
+            single_stock_notify=False,
+            trading_watch_confirm_enabled=True,
+        )
+        args = SimpleNamespace(no_notify=False, no_context_snapshot=False, workers=1)
+
+        with patch(
+            "src.services.intraday_monitor_service.get_market_now",
+            return_value=datetime(2026, 4, 15, 9, 5, 0),
+        ), patch(
+            "src.services.intraday_monitor_service.is_market_open",
+            return_value=True,
+        ), patch(
+            "src.services.intraday_monitor_service.is_market_session_active",
+            return_value=False,
+        ), patch(
+            "src.services.intraday_monitor_service.IntradayTimeframeConfirmationService",
+        ) as confirmation_cls:
+            confirmation_cls.return_value.check_previous_session_data_readiness.return_value = {
+                "checked_codes": 1,
+                "session_date": "2026-04-14",
+                "periods": {
+                    "60m": {"ok_codes": 1, "failed_codes": 0},
+                    "15m": {"ok_codes": 1, "failed_codes": 0},
+                    "5m": {"ok_codes": 1, "failed_codes": 0},
+                },
+                "failures": [],
+            }
+            results = run_intraday_watch_scan_once(
+                config=config,
+                args=args,
+                stock_codes=["600519"],
+                current_time=datetime(2026, 4, 15, 9, 5, 0),
+            )
+
+        self.assertEqual(results, [])
+        confirmation_cls.return_value.check_previous_session_data_readiness.assert_called_once_with(
+            ["600519"],
+            current_time=datetime(2026, 4, 15, 9, 5, 0),
+        )
+        monitor_module._INTRADAY_PREMARKET_DATA_CHECKS.clear()
+
+    def test_startup_prepare_fetches_previous_session_even_outside_premarket_window(self):
+        from src.services import intraday_monitor_service as monitor_module
+
+        monitor_module._INTRADAY_PREMARKET_DATA_CHECKS.clear()
+        config = SimpleNamespace(trading_watch_confirm_enabled=False)
+        current_time = datetime(2026, 4, 15, 16, 10, 0)
+
+        with patch(
+            "src.services.intraday_monitor_service.get_market_now",
+            return_value=current_time,
+        ), patch(
+            "src.services.intraday_monitor_service.IntradayTimeframeConfirmationService",
+        ) as confirmation_cls:
+            confirmation_cls.return_value.check_previous_session_data_readiness.return_value = {
+                "checked_codes": 1,
+                "session_date": "2026-04-14",
+                "periods": {
+                    "60m": {"ok_codes": 1, "failed_codes": 0},
+                    "15m": {"ok_codes": 1, "failed_codes": 0},
+                    "5m": {"ok_codes": 1, "failed_codes": 0},
+                },
+                "failures": [],
+            }
+            prepare_intraday_watch_scan_startup_data(
+                config=config,
+                stock_codes=["600519"],
+                current_time=current_time,
+            )
+
+        confirmation_cls.return_value.check_previous_session_data_readiness.assert_called_once_with(
+            ["600519"],
+            current_time=current_time,
+        )
+        monitor_module._INTRADAY_PREMARKET_DATA_CHECKS.clear()
 
     def test_watch_scan_atomic_mode_sends_structured_intraday_alerts(self):
         from src.analyzer import AnalysisResult
@@ -1173,11 +1292,204 @@ class TestIntradayMonitorService(unittest.TestCase):
         self.assertEqual(sent_count, 0)
         joined = "\n".join(captured.output)
         self.assertIn("尚未达到 sandbox-parity 最终买点", joined)
-        self.assertIn("gate=open 且 watch=confirmed", joined)
+        self.assertIn("watch=ready/confirmed 且 5m=favorable/neutral/chase_risk", joined)
         self.assertIn("proxy_score=71.0", joined)
         self.assertIn("reason=pass", joined)
+        self.assertIn("15m=confirmed_breakout", joined)
+        self.assertIn("5m=entry_ready", joined)
         self.assertIn("atomic 推送汇总：候选=1，已推送=0", joined)
         self.assertIn("观察态跳过=1", joined)
+
+    def test_atomic_alert_soft_confirm_ready_chase_risk_enters_rank_topk(self):
+        from src.analyzer import AnalysisResult
+        from src.services.intraday_monitor_service import (
+            _push_intraday_watch_atomic_alerts,
+        )
+
+        notifier = _DummyNotifier()
+        result = AnalysisResult(
+            code="600519",
+            name="贵州茅台",
+            sentiment_score=80,
+            trend_prediction="看多",
+            operation_advice="买入",
+            decision_type="buy",
+            analysis_summary="soft-confirm 候选。",
+            current_price=1450.0,
+            change_pct=2.35,
+            trading_discipline={
+                "gate_status": "caution",
+                "watch_confirm_status": "ready",
+                "signal_id": "sig-soft-confirm",
+                "position_advice_no_position": "按 soft-confirm 口径进入排序。",
+            },
+            dashboard={
+                "data_perspective": {
+                    "price_position": {"bias_ma5": 0.01},
+                }
+            },
+        )
+        result.agent_metadata = {
+            "intraday_rule_only": {
+                "signal_side": "buy",
+                "actionable": True,
+                "signal_score": 80,
+                "normalized_score": 0.85,
+                "priority": "medium",
+                "trend_status": "多头排列",
+                "volume_status": "放量上涨",
+            }
+        }
+        confirmation_service = MagicMock()
+        confirmation_service.confirm.return_value = {
+            "status": "ready",
+            "watch_status": "ready",
+            "gate_status": "caution",
+            "gate_reason": "60m/15m 已确认，5m 动量较强，交给 proxy 排序。",
+            "note": "soft-confirm 候选。",
+            "quality_15m": {"quality": "confirmed_breakout"},
+            "timing_5m": {"timing": "chase_risk", "available": True},
+        }
+
+        with patch(
+            "src.services.intraday_monitor_service.Config.get_instance",
+            return_value=SimpleNamespace(
+                intraday_stop_monitor_enabled=True,
+                intraday_sub_book_enabled=False,
+                intraday_sub_books=(),
+                intraday_proxy_review_mode="proxy_rank_topk_v1",
+                intraday_proxy_min_score=55.0,
+            ),
+        ), patch(
+            "src.services.push_trade_action_service.load_push_portfolio_snapshot",
+            return_value={"total_equity": 90000.0, "total_market_value": 0.0},
+        ), patch(
+            "src.services.push_trade_action_service._find_position_shares",
+            return_value=0.0,
+        ), patch(
+            "src.services.intraday_monitor_service.NotificationBuilder.build_intraday_signal_alert",
+            return_value="600519:buy",
+        ), self.assertLogs("src.services.intraday_monitor_service", level="INFO") as captured:
+            sent_count = _push_intraday_watch_atomic_alerts(
+                notifier=notifier,
+                results=[result],
+                current_time=datetime(2026, 5, 7, 13, 45, 0),
+                confirmation_service=confirmation_service,
+            )
+
+        self.assertEqual(sent_count, 1)
+        self.assertEqual(len(notifier.sent), 1)
+        joined = "\n".join(captured.output)
+        self.assertIn("已达到 sandbox-parity 最终买点", joined)
+        self.assertIn("watch=ready", joined)
+        self.assertIn("proxy_rank_topk_v1 候选=1", joined)
+
+    def test_resolve_intraday_watch_discipline_preserves_timeframe_confirmation(self):
+        from src.services.intraday_monitor_service import (
+            _format_intraday_confirmation_debug,
+            _resolve_intraday_watch_discipline,
+        )
+
+        result = SimpleNamespace(
+            query_id="q1",
+            trading_discipline={
+                "gate_status": "caution",
+                "watch_confirm_status": "ready",
+                "intraday_timeframe_confirmation": {
+                    "status": "ready",
+                    "watch_status": "ready",
+                    "gate_status": "caution",
+                    "gate_reason": "60m 和 15m 已经站住，但 5m 入场节奏还不够舒服。",
+                    "watch_mode_recommendation": "observe",
+                    "recommended_observe_minutes": 0,
+                    "note": "等待 5m 回踩不破后再试仓。",
+                    "periods": {
+                        "60m": {"ok": True, "rows": 24, "source": "TickFlowFetcher", "error": None},
+                        "15m": {"ok": True, "rows": 32, "source": "TickFlowFetcher", "error": None},
+                        "5m": {"ok": True, "rows": 48, "source": "TickFlowFetcher+realtime:tickflow", "error": None},
+                    },
+                    "quality_15m": {"quality": "confirmed_breakout"},
+                    "timing_5m": {
+                        "timing": "wait_pullback",
+                        "available": True,
+                        "volume_ratio": 0.72,
+                        "deviation_fast_pct": -0.35,
+                        "recent_return_pct": -0.42,
+                    },
+                },
+            },
+        )
+        result.resolve_trading_discipline = MagicMock(
+            return_value={
+                "gate_status": "open",
+                "gate_reason": "当前信号可执行，但仍需严格遵守止损和仓位纪律。",
+                "watch_confirm_status": "ready",
+                "signal_id": "sig-ready",
+            }
+        )
+
+        discipline = _resolve_intraday_watch_discipline(
+            result,
+            current_time=datetime(2026, 5, 7, 11, 20),
+        )
+
+        self.assertEqual(discipline.get("gate_status"), "caution")
+        self.assertEqual(
+            discipline.get("gate_reason"),
+            "60m 和 15m 已经站住，但 5m 入场节奏还不够舒服。",
+        )
+        self.assertEqual(discipline.get("watch_confirm_status"), "ready")
+        debug = _format_intraday_confirmation_debug(discipline)
+        self.assertIn("confirm_status=ready", debug)
+        self.assertIn("confirm_gate=caution", debug)
+        self.assertIn("15m=confirmed_breakout", debug)
+        self.assertIn("5m=wait_pullback", debug)
+        self.assertIn("vol_ratio=0.72", debug)
+        self.assertNotIn("60m_rows=24@TickFlowFetcher", debug)
+        self.assertNotIn("5m_rows=48@TickFlowFetcher+realtime:tickflow", debug)
+
+    def test_format_intraday_confirmation_debug_expands_period_details_when_payload_is_abnormal(self):
+        from src.services.intraday_monitor_service import _format_intraday_confirmation_debug
+
+        discipline = {
+            "intraday_timeframe_confirmation": {
+                "status": "ready",
+                "watch_status": "ready",
+                "gate_status": "caution",
+                "gate_reason": "5m 时点缺失。",
+                "quality_15m": {"quality": "confirmed_breakout"},
+                "timing_5m": {"timing": "missing", "available": False},
+                "periods": {
+                    "60m": {"ok": True, "rows": 24, "source": "TickFlowFetcher", "error": None},
+                    "15m": {"ok": False, "rows": 0, "source": None, "error": "insufficient_rows<12>"},
+                    "5m": {"ok": True, "rows": 48, "source": "TickFlowFetcher+realtime:tickflow", "error": None},
+                },
+            }
+        }
+
+        debug = _format_intraday_confirmation_debug(discipline)
+
+        self.assertIn("15m_rows=0@none err=insufficient_rows<12>", debug)
+        self.assertIn("60m_rows=24@TickFlowFetcher", debug)
+
+    def test_format_intraday_confirmation_debug_marks_unavailable_children_as_not_evaluated(self):
+        from src.services.intraday_monitor_service import _format_intraday_confirmation_debug
+
+        discipline = {
+            "intraday_timeframe_confirmation": {
+                "status": "unavailable",
+                "periods": {
+                    "60m": {"ok": False, "rows": 0, "source": "TickFlowFetcher", "error": "insufficient_rows<8>"},
+                    "15m": {"ok": True, "rows": 12, "source": "TickFlowFetcher", "error": None},
+                    "5m": {"ok": True, "rows": 36, "source": "TickFlowFetcher", "error": None},
+                },
+            }
+        }
+
+        debug = _format_intraday_confirmation_debug(discipline)
+
+        self.assertIn("15m=not_evaluated", debug)
+        self.assertIn("5m=not_evaluated", debug)
 
     def test_atomic_alert_rank_topk_selects_per_sub_book(self):
         from src.analyzer import AnalysisResult

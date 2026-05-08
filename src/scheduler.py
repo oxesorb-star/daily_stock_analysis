@@ -193,6 +193,8 @@ class Scheduler:
         interval_seconds: int,
         run_immediately: bool = False,
         name: Optional[str] = None,
+        align_to_wall_clock: bool = False,
+        should_run: Optional[Callable[[], bool]] = None,
     ) -> None:
         """Register a periodic background task executed inside the scheduler loop.
 
@@ -213,18 +215,39 @@ class Scheduler:
             "name": name or getattr(task, "__name__", "background_task"),
             "thread": None,
             "running": False,
+            "align_to_wall_clock": align_to_wall_clock,
+            "should_run": should_run,
         }
         if not run_immediately:
-            entry["last_run"] = time.time()
+            anchor_time = time.time()
+            if align_to_wall_clock:
+                boundary_time = anchor_time - (anchor_time % clamped_interval)
+                boundary_grace = min(30, clamped_interval)
+                if anchor_time - boundary_time <= boundary_grace:
+                    entry["last_run"] = boundary_time - clamped_interval
+                else:
+                    entry["last_run"] = boundary_time
+            else:
+                entry["last_run"] = anchor_time
         self._background_tasks.append(entry)
         logger.info(
-            "已注册后台任务: %s（间隔 %s 秒，立即执行=%s）",
+            "已注册后台任务: %s（间隔 %s 秒，立即执行=%s，墙钟对齐=%s）",
             entry["name"],
             entry["interval_seconds"],
             run_immediately,
+            align_to_wall_clock,
         )
         if run_immediately:
             self._start_background_task(entry)
+
+    def _mark_background_task_checked(self, entry: Dict[str, Any], now: Optional[float] = None) -> None:
+        """Advance last_run while preserving wall-clock alignment when requested."""
+        checked_at = time.time() if now is None else now
+        interval = int(entry.get("interval_seconds") or 0)
+        if entry.get("align_to_wall_clock") and interval > 0:
+            entry["last_run"] = checked_at - (checked_at % interval)
+        else:
+            entry["last_run"] = checked_at
 
     def _start_background_task(self, entry: Dict[str, Any]) -> bool:
         """Start one background task in a dedicated daemon thread."""
@@ -242,7 +265,7 @@ class Scheduler:
                 entry["running"] = False
                 entry["thread"] = None
 
-        entry["last_run"] = time.time()
+        self._mark_background_task_checked(entry)
         entry["running"] = True
         worker = threading.Thread(
             target=_runner,
@@ -268,6 +291,17 @@ class Scheduler:
                 entry["thread"] = None
             if now - entry["last_run"] < entry["interval_seconds"]:
                 continue
+            should_run = entry.get("should_run")
+            if callable(should_run):
+                try:
+                    should_start = bool(should_run())
+                except Exception as exc:  # pragma: no cover - defensive guard
+                    logger.warning("后台任务 %s 运行条件检查失败，跳过本轮: %s", entry["name"], exc)
+                    should_start = False
+                if not should_start:
+                    self._mark_background_task_checked(entry, now)
+                    logger.debug("后台任务 %s 当前不满足运行条件，保持待机", entry["name"])
+                    continue
             self._start_background_task(entry)
 
     def run(self):
@@ -335,6 +369,8 @@ def run_with_schedule(
             interval_seconds=entry["interval_seconds"],
             run_immediately=entry.get("run_immediately", False),
             name=entry.get("name"),
+            align_to_wall_clock=entry.get("align_to_wall_clock", False),
+            should_run=entry.get("should_run"),
         )
     scheduler.set_daily_task(task, run_immediately=run_immediately)
     scheduler.run()

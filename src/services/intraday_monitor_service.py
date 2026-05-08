@@ -10,14 +10,19 @@ import math
 import os
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime
+from datetime import datetime, time as dt_time
 from typing import Any, Dict, List, Optional, Tuple
 
 from data_provider import DataFetcherManager
 from src.analyzer import AnalysisResult
 from src.config import Config, parse_env_bool
 from src.core.pipeline import StockAnalysisPipeline
-from src.core.trading_calendar import get_market_for_stock, is_market_session_active
+from src.core.trading_calendar import (
+    get_market_for_stock,
+    get_market_now,
+    is_market_open,
+    is_market_session_active,
+)
 from src.notification import NotificationBuilder, NotificationService
 from src.services.hunter_service import IntradayHunterService
 from src.services.intraday_llm_veto_service import IntradayLLMVetoService
@@ -37,6 +42,7 @@ INTRADAY_PROXY_REVIEW_MODE_DEFAULT = "auto"
 INTRADAY_PROXY_MIN_SCORE_DEFAULT = 55.0
 INTRADAY_PROXY_RANK_TOPK_ENTRY_CAPITAL_PCT = 25.0
 INTRADAY_PROXY_RANK_TOPK_MAX_TOTAL_EXPOSURE_PCT = 80.0
+INTRADAY_SOFT_CONFIRM_ENTRY_TIMINGS = frozenset({"favorable", "neutral", "chase_risk"})
 _SUPPORTED_INTRADAY_PROXY_REVIEW_MODES = {
     "off",
     "proxy_soft",
@@ -61,6 +67,7 @@ def _intraday_llm_path_disabled() -> bool:
 # 盘中 LLM 哨兵每日调用计数（进程内，跨交易日自动过期）
 # 结构：{"YYYY-MM-DD": {"_total": int, "<code>": int}}
 _VETO_DAILY_COUNTERS: Dict[str, Dict[str, int]] = {}
+_INTRADAY_PREMARKET_DATA_CHECKS: Dict[str, bool] = {}
 
 
 def _veto_counters_for_day(day_key: str) -> Dict[str, int]:
@@ -107,6 +114,95 @@ def _filter_codes_for_active_session(
         if market and is_market_session_active(market, current_time=current_time):
             active_codes.append(code)
     return active_codes
+
+
+def _should_run_previous_session_data_check(
+    *,
+    current_time: Optional[datetime] = None,
+) -> bool:
+    market_now = get_market_now("cn", current_time=current_time)
+    if not is_market_open("cn", market_now.date()):
+        return False
+    current_clock = market_now.timetz().replace(tzinfo=None)
+    return dt_time(8, 55) <= current_clock < dt_time(9, 30)
+
+
+def _run_previous_session_data_check_if_needed(
+    *,
+    config: Config,
+    stock_codes: List[str],
+    current_time: Optional[datetime] = None,
+    force: bool = False,
+) -> None:
+    if not force and not getattr(config, "trading_watch_confirm_enabled", False):
+        return
+    if not stock_codes:
+        return
+    if not force and not _should_run_previous_session_data_check(current_time=current_time):
+        return
+
+    market_now = get_market_now("cn", current_time=current_time)
+    day_key = market_now.date().isoformat()
+    stale_keys = [key for key in _INTRADAY_PREMARKET_DATA_CHECKS if key != day_key]
+    for key in stale_keys:
+        _INTRADAY_PREMARKET_DATA_CHECKS.pop(key, None)
+    if _INTRADAY_PREMARKET_DATA_CHECKS.get(day_key):
+        return
+
+    try:
+        confirmation_service = IntradayTimeframeConfirmationService()
+        summary = confirmation_service.check_previous_session_data_readiness(
+            stock_codes,
+            current_time=current_time,
+        )
+    except Exception as exc:  # pragma: no cover - fail-open guard
+        label = "启动上一交易日分钟线准备" if force else "盘前前日分钟线自检"
+        logger.warning("[IntradayConfirm] %s失败（已降级跳过）: %s", label, exc)
+        return
+
+    checked_codes = int(summary.get("checked_codes") or 0)
+    if checked_codes <= 0:
+        return
+
+    label = "启动上一交易日分钟线准备" if force else "盘前前日分钟线自检"
+    period_summary = summary.get("periods") or {}
+    logger.info(
+        "[IntradayConfirm] %s完成: session=%s codes=%s 60m=%s/%s 15m=%s/%s 5m=%s/%s",
+        label,
+        summary.get("session_date") or "unknown",
+        checked_codes,
+        int((period_summary.get("60m") or {}).get("ok_codes") or 0),
+        checked_codes,
+        int((period_summary.get("15m") or {}).get("ok_codes") or 0),
+        checked_codes,
+        int((period_summary.get("5m") or {}).get("ok_codes") or 0),
+        checked_codes,
+    )
+
+    failures = summary.get("failures") or []
+    if failures:
+        sample = "；".join(
+            f"{item.get('code')}:{item.get('period')} rows={item.get('rows')} source={item.get('source')} reason={item.get('reason')}"
+            for item in failures[:5]
+        )
+        logger.warning("[IntradayConfirm] %s存在缺口: %s", label, sample)
+
+    _INTRADAY_PREMARKET_DATA_CHECKS[day_key] = True
+
+
+def prepare_intraday_watch_scan_startup_data(
+    *,
+    config: Config,
+    stock_codes: List[str],
+    current_time: Optional[datetime] = None,
+) -> None:
+    """Fetch the previous completed session's minute bars once at schedule startup."""
+    _run_previous_session_data_check_if_needed(
+        config=config,
+        stock_codes=stock_codes,
+        current_time=current_time,
+        force=True,
+    )
 
 
 def _normalize_intraday_push_mode(config: Config) -> str:
@@ -419,6 +515,11 @@ def _resolve_intraday_watch_discipline(
     created_at: Optional[datetime] = None,
 ) -> Dict[str, Any]:
     resolver = getattr(result, "resolve_trading_discipline", None)
+    current_discipline = (
+        dict(result.trading_discipline or {})
+        if isinstance(getattr(result, "trading_discipline", None), dict)
+        else {}
+    )
     discipline: Dict[str, Any] = {}
     if callable(resolver):
         try:
@@ -432,9 +533,61 @@ def _resolve_intraday_watch_discipline(
     elif isinstance(getattr(result, "trading_discipline", None), dict):
         discipline = dict(result.trading_discipline or {})
 
+    discipline = _preserve_intraday_timeframe_confirmation(discipline, current_discipline)
+
     if discipline:
         result.trading_discipline = dict(discipline)
     return discipline
+
+
+def _preserve_intraday_timeframe_confirmation(
+    discipline: Dict[str, Any],
+    current_discipline: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Keep the live minute-bar confirmation authoritative after snapshot rebuild."""
+    confirmation = current_discipline.get("intraday_timeframe_confirmation")
+    if not isinstance(confirmation, dict):
+        return discipline
+
+    merged = dict(discipline or {})
+    merged["intraday_timeframe_confirmation"] = dict(confirmation)
+
+    watch_status = str(confirmation.get("watch_status") or "").strip().lower()
+    if watch_status in {"pending", "ready", "confirmed"}:
+        merged["watch_confirm_status"] = watch_status
+
+    gate_status = str(confirmation.get("gate_status") or "").strip().lower()
+    if gate_status in {"open", "caution", "blocked"}:
+        merged["gate_status"] = gate_status
+
+    gate_reason = str(confirmation.get("gate_reason") or "").strip()
+    if gate_reason:
+        merged["gate_reason"] = gate_reason
+
+    watch_mode = str(confirmation.get("watch_mode_recommendation") or "").strip().lower()
+    if watch_mode:
+        merged["watch_mode_recommendation"] = watch_mode
+
+    observe_minutes = _to_float(confirmation.get("recommended_observe_minutes"))
+    if observe_minutes is not None:
+        merged["min_observe_minutes"] = int(max(0, observe_minutes))
+
+    watch_note = str(confirmation.get("note") or "").strip()
+    if watch_note:
+        merged["watch_confirm_note"] = watch_note
+
+    checklist = _dedupe_text_items(
+        list(merged.get("watch_confirm_checks") or [])
+        + list(confirmation.get("checklist") or [])
+    )
+    if checklist:
+        merged["watch_confirm_checks"] = checklist[:6]
+
+    no_position_advice = str(confirmation.get("position_advice_no_position") or "").strip()
+    if no_position_advice:
+        merged["position_advice_no_position"] = no_position_advice
+
+    return merged
 
 
 def _get_persistent_intraday_state(
@@ -598,7 +751,110 @@ def _is_final_buy_watch_state(discipline: Optional[Dict[str, Any]]) -> bool:
         return False
     gate_status = str(discipline.get("gate_status") or "").strip().lower()
     watch_status = str(discipline.get("watch_confirm_status") or "").strip().lower()
+    if watch_status not in {"ready", "confirmed"}:
+        return False
+
+    confirmation = discipline.get("intraday_timeframe_confirmation")
+    timing_5m = confirmation.get("timing_5m") if isinstance(confirmation, dict) else None
+    timing_status = ""
+    if isinstance(timing_5m, dict):
+        timing_status = str(timing_5m.get("timing") or "").strip().lower()
+    if timing_status:
+        return timing_status in INTRADAY_SOFT_CONFIRM_ENTRY_TIMINGS
+
     return gate_status == "open" and watch_status == "confirmed"
+
+
+def _final_buy_watch_state_requirement_label() -> str:
+    return "watch=ready/confirmed 且 5m=favorable/neutral/chase_risk"
+
+
+def _format_intraday_confirmation_debug(discipline: Optional[Dict[str, Any]]) -> str:
+    if not isinstance(discipline, dict):
+        return ""
+
+    confirmation = discipline.get("intraday_timeframe_confirmation")
+    if not isinstance(confirmation, dict):
+        return ""
+
+    details: List[str] = []
+    confirm_status = str(confirmation.get("status") or "").strip().lower()
+    if confirm_status:
+        details.append(f"confirm_status={confirm_status}")
+
+    confirm_watch = str(confirmation.get("watch_status") or "").strip().lower()
+    if confirm_watch:
+        details.append(f"confirm_watch={confirm_watch}")
+
+    confirm_gate = str(confirmation.get("gate_status") or "").strip().lower()
+    if confirm_gate:
+        details.append(f"confirm_gate={confirm_gate}")
+
+    gate_reason = str(discipline.get("gate_reason") or confirmation.get("gate_reason") or "").strip()
+    if gate_reason:
+        details.append(f"gate_reason={gate_reason}")
+
+    quality_15m = confirmation.get("quality_15m")
+    if isinstance(quality_15m, dict) and quality_15m:
+        quality_value = str(quality_15m.get("quality") or "").strip().lower()
+        details.append(f"15m={quality_value or 'missing'}")
+    elif confirm_status == "unavailable":
+        details.append("15m=not_evaluated")
+    else:
+        details.append("15m=missing")
+
+    timing_5m = confirmation.get("timing_5m")
+    if isinstance(timing_5m, dict) and timing_5m:
+        timing_value = str(timing_5m.get("timing") or "").strip().lower()
+        details.append(f"5m={timing_value or 'missing'}")
+
+        volume_ratio = _to_float(timing_5m.get("volume_ratio"))
+        if volume_ratio is not None:
+            details.append(f"vol_ratio={volume_ratio:.2f}")
+
+        deviation_fast_pct = _to_float(timing_5m.get("deviation_fast_pct"))
+        if deviation_fast_pct is not None:
+            details.append(f"dev_fast={deviation_fast_pct:.2f}%")
+
+        recent_return_pct = _to_float(timing_5m.get("recent_return_pct"))
+        if recent_return_pct is not None:
+            details.append(f"recent_ret={recent_return_pct:.2f}%")
+    elif confirm_status == "unavailable":
+        details.append("5m=not_evaluated")
+    else:
+        details.append("5m=missing")
+
+    periods = confirmation.get("periods") or {}
+    include_period_details = False
+    if isinstance(periods, dict):
+        for period in ("60m", "15m", "5m"):
+            payload = periods.get(period)
+            if not isinstance(payload, dict):
+                include_period_details = True
+                break
+            rows = int(payload.get("rows") or 0)
+            source = str(payload.get("source") or "none").strip() or "none"
+            ok = bool(payload.get("ok"))
+            error = str(payload.get("error") or "").strip()
+            if not ok or rows <= 0 or source == "none" or error:
+                include_period_details = True
+                break
+
+    if include_period_details and isinstance(periods, dict):
+        for period in ("60m", "15m", "5m"):
+            payload = periods.get(period)
+            if not isinstance(payload, dict):
+                continue
+            rows = int(payload.get("rows") or 0)
+            source = str(payload.get("source") or "none").strip() or "none"
+            ok = bool(payload.get("ok"))
+            token = f"{period}_rows={rows}@{source}"
+            error = str(payload.get("error") or "").strip()
+            if not ok and error:
+                token = f"{token} err={error}"
+            details.append(token)
+
+    return "，".join(details)
 
 
 def _format_intraday_proxy_review_label(mode: str, min_score: float) -> str:
@@ -716,6 +972,8 @@ def _evaluate_post_confirmation_proxy_gate(
         "passed": proxy.passed,
         "downgraded": proxy.downgraded,
         "reason": proxy.reason,
+        "quality_15m": dict(quality_15m),
+        "timing_5m": dict(timing_5m),
     }
     agent_meta["intraday_rule_only"] = rule_only_meta
     result.agent_metadata = agent_meta
@@ -1068,22 +1326,28 @@ def _push_intraday_watch_atomic_alerts(
         current_status = str(discipline.get("watch_confirm_status") or "").strip().lower()
         payload_hash = _build_intraday_watch_payload_hash(result, discipline, action=action)
         proxy_score, proxy_reason = _get_post_confirmation_proxy_summary(result)
+        confirmation_debug = _format_intraday_confirmation_debug(discipline)
 
         if sandbox_parity and action == "buy" and not _is_final_buy_watch_state(discipline):
             summary["observe_only"] += 1
+            final_buy_requirement = _final_buy_watch_state_requirement_label()
             if proxy_score is None:
                 logger.info(
-                    "[IntradayWatch] %s 尚未达到 sandbox-parity 最终买点（要求 gate=open 且 watch=confirmed），当前 gate=%s watch=%s，proxy_score=unavailable，跳过观察态提醒",
+                    "[IntradayWatch] %s 尚未达到 sandbox-parity 最终买点（要求 %s），当前 gate=%s watch=%s%s，proxy_score=unavailable，跳过观察态提醒",
                     result.code,
+                    final_buy_requirement,
                     str(discipline.get("gate_status") or "-").strip() or "-",
                     current_status or "-",
+                    f"，{confirmation_debug}" if confirmation_debug else "",
                 )
             else:
                 logger.info(
-                    "[IntradayWatch] %s 尚未达到 sandbox-parity 最终买点（要求 gate=open 且 watch=confirmed），当前 gate=%s watch=%s，proxy_score=%.1f reason=%s，跳过观察态提醒",
+                    "[IntradayWatch] %s 尚未达到 sandbox-parity 最终买点（要求 %s），当前 gate=%s watch=%s%s，proxy_score=%.1f reason=%s，跳过观察态提醒",
                     result.code,
+                    final_buy_requirement,
                     str(discipline.get("gate_status") or "-").strip() or "-",
                     current_status or "-",
+                    f"，{confirmation_debug}" if confirmation_debug else "",
                     proxy_score,
                     proxy_reason,
                 )
@@ -1440,6 +1704,14 @@ def run_intraday_watch_scan_once(
         logger.info("[IntradayWatch] 当前无自选股，跳过盘中轮询")
         return []
 
+    _run_previous_session_data_check_if_needed(
+        config=config,
+        stock_codes=runtime_codes,
+        current_time=current_time,
+    )
+
+    proxy_review_mode, proxy_min_score = _resolve_intraday_proxy_review_settings(config)
+
     active_codes = _filter_codes_for_active_session(runtime_codes, current_time=current_time)
     if not active_codes:
         logger.info("[IntradayWatch] 当前无处于连续竞价时段的标的，跳过本轮")
@@ -1471,9 +1743,11 @@ def run_intraday_watch_scan_once(
     pipeline.notifier = notifier
 
     logger.info(
-        "[IntradayWatch] 启动盘中 watchlist 轮询：%d -> %d 只活跃标的",
+        "[IntradayWatch] 启动盘中 watchlist 轮询：%d -> %d 只活跃标的（push_mode=%s，proxy_review=%s）",
         len(runtime_codes),
         len(active_codes),
+        push_mode,
+        _format_intraday_proxy_review_label(proxy_review_mode, proxy_min_score),
     )
     candidate_codes, _ = _prefilter_intraday_watch_candidates(
         pipeline=pipeline,

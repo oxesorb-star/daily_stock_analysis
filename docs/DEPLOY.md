@@ -190,6 +190,64 @@ journalctl -u stock-analyzer -f
 
 ---
 
+## 🪟 方案四：Windows + NSSM 开机自启
+
+适用于 Windows 服务器/工作站，把 `main.py --schedule` 注册为系统服务。
+
+### 1. 准备命令路径
+
+- Python 可执行文件：`E:\Quant Machine\daily_stock_analysis\.venv\Scripts\python.exe`
+- 工作目录：`E:\Quant Machine\daily_stock_analysis`
+- 启动参数：`main.py --schedule --serve --host 0.0.0.0 --port 3000`
+
+### 2. 安装服务
+
+```powershell
+# 以管理员 PowerShell 执行
+$nssm = "E:\Python\Quant Trade\tools\nssm.exe"
+$app = "E:\Quant Machine\daily_stock_analysis\.venv\Scripts\python.exe"
+$workdir = "E:\Quant Machine\daily_stock_analysis"
+
+& $nssm install DailyStockAnalysisService $app "main.py --schedule --serve --host 0.0.0.0 --port 3000"
+& $nssm set DailyStockAnalysisService AppDirectory $workdir
+& $nssm set DailyStockAnalysisService DisplayName "Daily Stock Analysis Scheduler"
+& $nssm set DailyStockAnalysisService Start SERVICE_AUTO_START
+& $nssm start DailyStockAnalysisService
+```
+
+### 2.1 日常启停脚本
+
+仓库已内置 NSSM 服务启停脚本，可直接执行：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\start-nssm-service.ps1
+powershell -ExecutionPolicy Bypass -File .\scripts\stop-nssm-service.ps1
+```
+
+这两个脚本默认操作 `DailyStockAnalysisService`，适合绑定到桌面快捷方式，避免每次手动输入 `Start-Service` / `Stop-Service`。
+
+如果当前是普通权限打开，脚本会自动弹出 UAC 请求管理员授权；确认后才会真正执行服务启动或停止。
+
+如果 `.env` 中已配置 `FEISHU_WEBHOOK_URL`，服务启动成功后还会自动向飞书群机器人发送一条启动通知，方便确认 NSSM 服务是否真的拉起。
+
+当前主程序还会限制大盘复盘通知只在 `SCHEDULE_TIME` 对应时刻发送一次；同一天内其他手动运行、服务重启或重复触发只会更新本地复盘文件，不会再次推送复盘通知或重复创建飞书复盘文档。
+
+### 3. 删除旧服务（例如 QuantTradeService）
+
+```powershell
+# 以管理员 PowerShell 执行
+sc.exe stop QuantTradeService
+sc.exe delete QuantTradeService
+```
+
+### 4. 验证状态
+
+```powershell
+Get-Service DailyStockAnalysisService, QuantTradeService
+```
+
+---
+
 ## ⚙️ 配置说明
 
 ### 必须配置项
@@ -205,7 +263,13 @@ journalctl -u stock-analyzer -f
 | 配置项 | 默认值 | 说明 |
 |--------|--------|------|
 | `SCHEDULE_ENABLED` | `false` | 是否启用定时任务 |
-| `SCHEDULE_TIME` | `18:00` | 每日执行时间 |
+| `SCHEDULE_TIME` | `18:00` | 每日定时执行时间 |
+| `SCHEDULE_RUN_IMMEDIATELY` | `true` | schedule 模式启动时先执行一轮热身分析，但不发送通知、不创建复盘文档 |
+| `RUN_IMMEDIATELY` | `true` | 非 schedule 模式启动时是否立即执行一次分析 |
+| `INTRADAY_WATCH_SCAN_ENABLED` | `true` | 交易时段内后台轮询自选股，及时推送买点/加仓点 |
+| `INTRADAY_WATCH_SCAN_INTERVAL_MINUTES` | `10` | 盘中 watchscan 固定按开盘时间对齐的 10 分钟节拍启动，休盘时段待机 |
+| `INTRADAY_POSITION_MONITOR_ENABLED` | `true` | 交易时段内后台轮询持仓止损/止盈风险 |
+| `INTRADAY_POSITION_MONITOR_INTERVAL_MINUTES` | `2` | 盘中持仓风控轮询间隔（分钟） |
 | `MARKET_REVIEW_ENABLED` | `true` | 是否启用大盘复盘 |
 | `TAVILY_API_KEYS` | - | 新闻搜索（可选） |
 | `MINIMAX_API_KEYS` | - | MiniMax 搜索（可选） |
@@ -350,7 +414,7 @@ docker-compose -f ./docker/docker-compose.yml up -d
 
 ---
 
-## ☁️ 方案四：GitHub Actions 部署（免服务器）
+## ☁️ 方案五：GitHub Actions 部署（免服务器）
 
 **最简单的方案！** 无需服务器，利用 GitHub 免费计算资源。
 
