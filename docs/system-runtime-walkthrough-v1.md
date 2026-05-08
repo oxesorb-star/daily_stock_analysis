@@ -2,7 +2,7 @@
 
 本文围绕 **Phase 3 Wave 1-5 完成之后的当前代码状态** 描述从进程启动到盘中推送的完整链路，仅讲"现在实际运行的是什么"，不讲历史方案。作为当前默认对照，全程对照的是 [data/baselines/dual_pool_rank_topk_v1_4y_to_20260430_20260506.json](../data/baselines/dual_pool_rank_topk_v1_4y_to_20260430_20260506.json) 这份已冻结的 rank-top-k 4y 基线：long-only `54.31%`，overlay 参考 `70.8%`。旧 `52.05/26.85/59.92` 文档只保留作历史档案，不再作为当前默认口径。
 
-**当前结论（2026-05-08 刷新）**：盘中 watch 扫描在默认环境（`INTRADAY_DISABLE_LLM_PATH=true`）下**完全不调 LLM**——预筛、完整分析、推送前最终否决全部由规则链承担；在当前本地 `.env`（`INTRADAY_SUB_BOOK_ENABLED=true` 且 `INTRADAY_STOP_MONITOR_ENABLED=true`）下，`INTRADAY_PROXY_REVIEW_MODE=auto` 会解析为 `proxy_rank_topk_v1@55`，只对已经到达 soft-confirm 最终买点的候选做子账本内 top-k 终排：`watch=ready/confirmed` 且 `timing_5m=favorable/neutral/chase_risk` 可进排序，`wait_pullback` 与 session risk 仍保持观察。`intraday_watch_scan` 现在固定保持 10 分钟节拍，按各市场开盘后的 `xx:00/10/20/30/40/50` 边界启动，休盘、午休和收盘后由 scheduler 运行条件保持待机；schedule 启动时会先拉取上一完整交易日分钟线，给首轮盘中确认做准备。每日复盘（market_review）仍保留 LLM，不在本轮 scope。
+**当前结论（2026-05-08 刷新）**：盘中 watch 扫描在默认环境（`INTRADAY_DISABLE_LLM_PATH=true`）下**完全不调 LLM**——预筛、完整分析、推送前最终否决全部由规则链承担；在当前本地 `.env`（`INTRADAY_SUB_BOOK_ENABLED=true` 且 `INTRADAY_STOP_MONITOR_ENABLED=true`）下，`INTRADAY_PROXY_REVIEW_MODE=auto` 会解析为 `proxy_rank_topk_v1@55`，只对已经到达 soft-confirm 最终买点的候选做子账本内 top-k 终排：`watch=ready/confirmed` 且 `timing_5m=favorable/neutral/chase_risk` 可进排序，`wait_pullback` 与 session risk 仍保持观察。`intraday_watch_scan` 现在固定保持 10 分钟节拍，按各市场常规开盘后的 10 分钟 tick 启动：A 股首轮为 09:30，第二轮为 09:40，之后 09:50、10:00 依次推进，午休和收盘后由 scheduler 运行条件保持待机；schedule 启动时会先拉取上一完整交易日分钟线，给首轮盘中确认做准备。每日复盘（market_review）仍保留 LLM，不在本轮 scope。
 
 **T+1 说明**：`max_hold_trading_days=8` 是"**交易日**"，不是 5m bar；[src/services/intraday_replay_service.py](../src/services/intraday_replay_service.py) 顶部注释明确 "The replay enforces A-share T+1: a stock bought on a given trading date cannot [be sold same day]"，入场后最早 T+1 交易日开盘才可退出，持仓窗口约 ≈ 10 个自然日。`decision_interval_bars=2`（每 10 分钟一次决策）只影响 ticks 粒度，不影响 T+1 锁仓。
 
@@ -47,7 +47,7 @@
 
 1. **每日分析** `run_full_analysis`：按 `SCHEDULE_TIMES`（如 `09:00,15:30`）触发；每次跑之前 `config.refresh_stock_list()` 热加载 `.env` 里的 `STOCK_LIST`。
 2. **盘中持仓监控** `intraday_position_monitor_task`（依赖 `intraday_position_monitor_enabled=true`）：每 `INTRADAY_POSITION_MONITOR_INTERVAL_MINUTES`（默认 2 分钟）跑一次；先执行 `run_intraday_position_monitor_once` 做 legacy 静态 `stop_loss_price / take_profit_price` 巡检，但命中 `INTRADAY_SUB_BOOKS_JSON` 的 sandbox-parity 子账本会自动跳过；随后再执行 [intraday_stop_monitor_service.py](../src/services/intraday_stop_monitor_service.py) 处理 tight_minus2 + max_hold 的动态卖点。
-3. **盘中 watch 扫描** `intraday_watch_scan_task`（依赖 `intraday_watch_scan_enabled=true`）：schedule 启动时先执行上一完整交易日分钟线准备；随后固定每 10 分钟按开盘时间后的墙钟边界启动一次，默认对齐 `xx:00/10/20/30/40/50`，受 scheduler 30 秒轮询粒度影响实际触发会有秒级偏移；若当前没有任何自选股所属市场处于连续竞价时段，scheduler 只推进检查点并保持待机，不进入 `run_intraday_watch_scan_once` → 本文第 5 节的主链路。
+3. **盘中 watch 扫描** `intraday_watch_scan_task`（依赖 `intraday_watch_scan_enabled=true`）：schedule 启动时先执行上一完整交易日分钟线准备；随后固定每 10 分钟按开盘 tick 启动一次，A 股为 `09:30` 第一轮、`09:40` 第二轮、`09:50` 第三轮，午后从 `13:00` 继续；受 scheduler 30 秒轮询粒度影响实际触发会有秒级偏移；若当前没有任何自选股所属市场处于连续竞价时段，scheduler 只推进检查点并保持待机，不进入 `run_intraday_watch_scan_once` → 本文第 5 节的主链路。
 
 三条任务相互独立、各自节拍、互不阻塞；`is_market_session_active()` 在各 task 内部做"交易时段过滤"，非交易时段直接 return。
 
