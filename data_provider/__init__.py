@@ -20,18 +20,20 @@
 
 【未配置 TUSHARE_TOKEN 时】
 1. EfinanceFetcher (Priority 0) - 最高优先级，来自 efinance 库
-2. AkshareFetcher (Priority 1) - 来自 akshare 库
-3. PytdxFetcher (Priority 2) - 来自 pytdx 库（通达信）
-4. TushareFetcher (Priority 2) - 来自 tushare 库（不可用）
-5. BaostockFetcher (Priority 3) - 来自 baostock 库
-6. YfinanceFetcher (Priority 4) - 来自 yfinance 库
-7. LongbridgeFetcher (Priority 5) - 长桥 OpenAPI（美股/港股兜底）
+2. RqDataFetcher (Priority 1) - 米筐 RQData（仅在显式启用且登录成功时加入）
+3. AkshareFetcher (Priority 1) - 来自 akshare 库
+4. PytdxFetcher (Priority 2) - 来自 pytdx 库（通达信）
+5. TushareFetcher (Priority 2) - 来自 tushare 库（不可用）
+6. BaostockFetcher (Priority 3) - 来自 baostock 库
+7. YfinanceFetcher (Priority 4) - 来自 yfinance 库
+8. LongbridgeFetcher (Priority 5) - 长桥 OpenAPI（美股/港股兜底）
 
 提示：优先级数字越小越优先，同优先级按初始化顺序排列
 """
 
 from .base import BaseFetcher, DataFetcherManager
 from .efinance_fetcher import EfinanceFetcher
+from .rqdata_fetcher import RqDataFetcher
 from .akshare_fetcher import AkshareFetcher, is_hk_stock_code
 from .tushare_fetcher import TushareFetcher
 from .pytdx_fetcher import PytdxFetcher
@@ -44,6 +46,7 @@ __all__ = [
     'BaseFetcher',
     'DataFetcherManager',
     'EfinanceFetcher',
+    'RqDataFetcher',
     'AkshareFetcher',
     'TushareFetcher',
     'PytdxFetcher',

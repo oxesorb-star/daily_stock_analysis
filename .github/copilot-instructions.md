@@ -15,7 +15,8 @@ If any instruction in this file conflicts with `AGENTS.md`, follow `AGENTS.md`.
 - Do not hardcode secrets, accounts, ports, model names, absolute environment-specific paths, or environment-specific branches.
 - Reuse existing modules, configuration entrypoints, scripts, and tests instead of adding parallel implementations.
 - For user-visible behavior changes, CLI/API changes, deployment changes, notification changes, or report-structure changes, update the relevant docs and `docs/CHANGELOG.md`.
-- In `docs/CHANGELOG.md`, the `[Unreleased]` section uses a **flat format**: one line per entry formatted as `- [type] description`, where type is one of `新功能`/`改进`/`修复`/`文档`/`测试`/`chore`. **Do not add `### category headers` inside `[Unreleased]`** to minimize merge conflicts in concurrent PRs. A maintainer will reorganize into the full categorized format at release time.
+- In `docs/CHANGELOG.md`, the `[Unreleased]` section uses a **flat format**: one line per entry formatted as `- [type] description（北京时间 YYYY-MM-DD HH:MM）`, where type is one of `新功能`/`改进`/`修复`/`文档`/`测试`/`chore`. **Do not add `### category headers` inside `[Unreleased]`** to minimize merge conflicts in concurrent PRs. Historical entries without exact time do not need retroactive backfill. A maintainer will reorganize into the full categorized format at release time.
+- When updating `docs/CHANGELOG.md` or `docs/local-version-history.md`, new entries added from 2026-04-24 onward must include a Beijing-time timestamp precise to the minute.
 - Use `README.md` for getting started, runtime/deployment, and high-level capability summaries; put detailed module behavior, page interaction, and troubleshooting guidance in the appropriate `docs/*.md` file.
 - If `README.md` is not updated, explain why and point to the document that was updated instead.
 - When config semantics change, sync `.env.example` and assess impact on local runs, Docker, GitHub Actions, API, Web, and Desktop.
@@ -31,6 +32,6 @@ If any instruction in this file conflicts with `AGENTS.md`, follow `AGENTS.md`.
 ## AI Asset Governance
 
 - `AGENTS.md` is the single source of truth for repository AI collaboration rules.
-- `CLAUDE.md` must remain a symlink to `AGENTS.md`.
+- `CLAUDE.md` must remain a symlink to `AGENTS.md`; when the local checkout platform cannot materialize symlinks, a plain-text fallback file whose content is exactly `AGENTS.md` is also acceptable.
 - Use `.github/instructions/*.instructions.md` for path-specific guidance.
 - Current repository collaboration skills live in `.claude/skills/`; keep them aligned with `AGENTS.md`.

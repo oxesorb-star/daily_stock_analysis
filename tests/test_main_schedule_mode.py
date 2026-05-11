@@ -8,7 +8,7 @@ import unittest
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from tests.litellm_stub import ensure_litellm_stub
 
@@ -132,7 +132,12 @@ class MainScheduleModeTestCase(unittest.TestCase):
                 "resolved_schedule_time": "18:00",
             },
         )
-        run_full_analysis.assert_called_once_with(config, args, None)
+        run_full_analysis.assert_called_once_with(
+            config,
+            args,
+            None,
+            is_startup_immediate_run=True,
+        )
         warning_log.assert_any_call(
             "定时模式下检测到 --stocks 参数；计划执行将忽略启动时股票快照，并在每次运行前重新读取最新的 STOCK_LIST。"
         )
@@ -170,7 +175,197 @@ class MainScheduleModeTestCase(unittest.TestCase):
             scheduled_call,
             {"schedule_time": "18:00", "resolved_schedule_time": "09:30"},
         )
-        run_full_analysis.assert_called_once_with(runtime_config, args, None)
+        run_full_analysis.assert_called_once_with(
+            runtime_config,
+            args,
+            None,
+            is_startup_immediate_run=True,
+        )
+
+    def test_schedule_mode_registers_intraday_background_tasks(self) -> None:
+        args = self._make_args(schedule=True)
+        config = self._make_config(
+            schedule_enabled=True,
+            intraday_watch_scan_enabled=True,
+            intraday_watch_scan_interval_minutes=5,
+            intraday_position_monitor_enabled=True,
+            intraday_position_monitor_interval_minutes=2,
+        )
+        scheduled_call = {}
+
+        def fake_run_with_schedule(
+            task,
+            schedule_time,
+            run_immediately,
+            background_tasks=None,
+            schedule_time_provider=None,
+        ):
+            scheduled_call["schedule_time"] = schedule_time
+            scheduled_call["run_immediately"] = run_immediately
+            scheduled_call["background_tasks"] = background_tasks or []
+
+        with patch("main.parse_arguments", return_value=args), \
+             patch("main.get_config", return_value=config), \
+             patch("main._reload_runtime_config", return_value=config), \
+             patch("main._should_run_intraday_watch_scan_immediately", return_value=False), \
+             patch("main._prepare_intraday_watch_scan_startup_data"), \
+             patch("main._build_schedule_time_provider", return_value=lambda: "18:00"), \
+             patch("main.setup_logging"), \
+             patch("main.run_full_analysis"), \
+             patch("src.scheduler.run_with_schedule", side_effect=fake_run_with_schedule):
+            exit_code = main.main()
+
+        self.assertEqual(exit_code, 0)
+        tasks_by_name = {
+            entry["name"]: entry for entry in scheduled_call["background_tasks"]
+        }
+        self.assertIn("intraday_watch_scan", tasks_by_name)
+        self.assertIn("intraday_position_monitor", tasks_by_name)
+        self.assertEqual(tasks_by_name["intraday_watch_scan"]["interval_seconds"], 600)
+        self.assertEqual(tasks_by_name["intraday_position_monitor"]["interval_seconds"], 120)
+        self.assertFalse(tasks_by_name["intraday_watch_scan"]["run_immediately"])
+        self.assertFalse(tasks_by_name["intraday_position_monitor"]["run_immediately"])
+        self.assertTrue(tasks_by_name["intraday_watch_scan"]["align_to_wall_clock"])
+        self.assertTrue(callable(tasks_by_name["intraday_watch_scan"]["should_run"]))
+
+    def test_schedule_mode_waits_for_next_aligned_watch_scan_tick_during_active_session(self) -> None:
+        args = self._make_args(schedule=True)
+        config = self._make_config(
+            schedule_enabled=True,
+            intraday_watch_scan_enabled=True,
+            intraday_watch_scan_interval_minutes=10,
+            stock_list=["SH600519"],
+        )
+        scheduled_call = {}
+
+        def fake_run_with_schedule(
+            task,
+            schedule_time,
+            run_immediately,
+            background_tasks=None,
+            schedule_time_provider=None,
+        ):
+            scheduled_call["background_tasks"] = background_tasks or []
+
+        with patch("main.parse_arguments", return_value=args), \
+             patch("main.get_config", return_value=config), \
+             patch("main._reload_runtime_config", return_value=config), \
+             patch("main._prepare_intraday_watch_scan_startup_data"), \
+             patch("main._build_schedule_time_provider", return_value=lambda: "18:00"), \
+             patch("main.setup_logging"), \
+             patch("main.run_full_analysis"), \
+             patch("src.core.trading_calendar.is_market_session_active", return_value=True), \
+             patch("src.scheduler.run_with_schedule", side_effect=fake_run_with_schedule):
+            exit_code = main.main()
+
+        self.assertEqual(exit_code, 0)
+        tasks_by_name = {
+            entry["name"]: entry for entry in scheduled_call["background_tasks"]
+        }
+        self.assertFalse(tasks_by_name["intraday_watch_scan"]["run_immediately"])
+        self.assertTrue(tasks_by_name["intraday_watch_scan"]["should_run"]())
+
+    def test_should_run_intraday_watch_scan_immediately_uses_fallback_stock_list(self) -> None:
+        with patch("src.core.trading_calendar.is_market_session_active", return_value=True):
+            should_run = main._should_run_intraday_watch_scan_immediately(
+                None,
+                fallback_stock_codes=["600519.SH"],
+            )
+
+        self.assertTrue(should_run)
+
+    def test_run_full_analysis_forces_single_stock_notify_and_skips_market_review_intraday(self) -> None:
+        args = self._make_args(schedule=True)
+        config = self._make_config(
+            schedule_enabled=True,
+            market_review_enabled=True,
+            merge_email_notification=True,
+            single_stock_notify=False,
+            save_context_snapshot=True,
+        )
+        pipeline = MagicMock()
+        pipeline.run.return_value = []
+
+        with patch(
+            "main._compute_trading_day_filter",
+            return_value=(["600519"], "cn", False),
+        ), patch(
+            "main._evaluate_market_review_push_eligibility",
+            return_value=(True, "ready", Path(self.temp_dir.name) / "marker"),
+        ), patch(
+            "src.core.trading_calendar.get_market_for_stock",
+            return_value="cn",
+        ), patch(
+            "src.core.trading_calendar.is_market_intraday_window",
+            return_value=True,
+        ), patch(
+            "src.core.pipeline.StockAnalysisPipeline",
+            return_value=pipeline,
+        ) as pipeline_cls, patch(
+            "src.core.market_review.run_market_review",
+        ) as run_market_review:
+            main.run_full_analysis(config, args, ["600519"])
+
+        kwargs = pipeline_cls.call_args.kwargs
+        self.assertTrue(kwargs["config"].single_stock_notify)
+        pipeline.run.assert_called_once_with(
+            stock_codes=["600519"],
+            dry_run=False,
+            send_notification=True,
+            merge_notification=False,
+        )
+        run_market_review.assert_not_called()
+
+    def test_run_full_analysis_suppresses_market_review_push_on_startup_immediate_run(self) -> None:
+        args = self._make_args(schedule=True)
+        config = self._make_config(
+            schedule_enabled=True,
+            market_review_enabled=True,
+            merge_email_notification=True,
+            single_stock_notify=False,
+            save_context_snapshot=True,
+        )
+        pipeline = MagicMock()
+        pipeline.run.return_value = []
+
+        with patch(
+            "main._compute_trading_day_filter",
+            return_value=(["600519"], "cn", False),
+        ), patch(
+            "main._evaluate_market_review_push_eligibility",
+            return_value=(True, "ready", Path(self.temp_dir.name) / "marker"),
+        ), patch(
+            "src.core.trading_calendar.get_market_for_stock",
+            return_value="cn",
+        ), patch(
+            "src.core.trading_calendar.is_market_intraday_window",
+            return_value=False,
+        ), patch(
+            "src.core.pipeline.StockAnalysisPipeline",
+            return_value=pipeline,
+        ) as pipeline_cls, patch(
+            "src.core.market_review.run_market_review",
+            return_value="review body",
+        ) as run_market_review, patch(
+            "src.feishu_doc.FeishuDocManager",
+        ) as feishu_doc_cls:
+            feishu_doc_cls.return_value.is_configured.return_value = True
+            main.run_full_analysis(
+                config,
+                args,
+                ["600519"],
+                is_startup_immediate_run=True,
+            )
+
+        self.assertFalse(run_market_review.call_args.kwargs["send_notification"])
+        self.assertFalse(pipeline_cls.call_args.kwargs["config"].single_stock_notify)
+        pipeline.run.assert_called_once_with(
+            stock_codes=["600519"],
+            dry_run=False,
+            send_notification=False,
+            merge_notification=False,
+        )
+        feishu_doc_cls.return_value.create_daily_doc.assert_not_called()
 
     def test_reload_runtime_config_preserves_process_env_overrides(self) -> None:
         self.env_path.write_text(
@@ -266,7 +461,11 @@ class MainScheduleModeTestCase(unittest.TestCase):
         self.assertEqual(call_order, ["reload_env", "reset_instance", "get_config"])
 
     def test_schedule_time_provider_propagates_config_read_failures(self) -> None:
-        with patch(
+        with patch.object(
+            main,
+            "_INITIAL_PROCESS_ENV",
+            {},
+        ), patch(
             "src.core.config_manager.ConfigManager.read_config_map",
             side_effect=RuntimeError("boom"),
         ):

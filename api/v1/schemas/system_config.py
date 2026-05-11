@@ -30,7 +30,7 @@ class SystemConfigFieldSchema(BaseModel):
     default_value: Optional[str] = None
     options: List[str | SystemConfigOption] = Field(default_factory=list)
     validation: Dict[str, Any] = Field(default_factory=dict)
-    display_order: int
+    display_order: float
 
 
 class SystemConfigCategorySchema(BaseModel):
@@ -39,7 +39,7 @@ class SystemConfigCategorySchema(BaseModel):
     category: str
     title: str
     description: Optional[str] = None
-    display_order: int
+    display_order: float
     fields: List[SystemConfigFieldSchema]
 
 

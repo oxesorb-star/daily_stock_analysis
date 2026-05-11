@@ -43,6 +43,7 @@ if os.getenv("GITHUB_ACTIONS") != "true" and os.getenv("USE_PROXY", "false").low
 
 import argparse
 import logging
+import platform
 import sys
 import time
 import uuid
@@ -57,6 +58,7 @@ from src.logging_config import setup_logging
 
 logger = logging.getLogger(__name__)
 _RUNTIME_ENV_FILE_KEYS = set()
+_INTRADAY_WATCH_SCAN_INTERVAL_MINUTES = 10
 
 
 def _get_active_env_path() -> Path:
@@ -402,10 +404,80 @@ def _compute_trading_day_filter(
     return (filtered_codes, effective_region, should_skip_all)
 
 
+def _should_run_intraday_watch_scan_immediately(
+    stock_codes: Optional[List[str]],
+    *,
+    fallback_stock_codes: Optional[List[str]] = None,
+    current_time: Optional[datetime] = None,
+    session_active_checker=None,
+) -> bool:
+    candidate_codes = stock_codes if stock_codes is not None else fallback_stock_codes
+    if not candidate_codes:
+        return False
+
+    from src.core.trading_calendar import get_market_for_stock, is_market_session_active
+    from data_provider.base import normalize_stock_code
+
+    checker = session_active_checker or is_market_session_active
+
+    active_markets = []
+    for code in candidate_codes:
+        normalized_code = normalize_stock_code(str(code or "").strip())
+        if not normalized_code:
+            continue
+        market = get_market_for_stock(normalized_code)
+        if market and market not in active_markets:
+            active_markets.append(market)
+
+    if not active_markets:
+        return False
+
+    return any(
+        checker(market, current_time=current_time)
+        for market in active_markets
+    )
+
+
+def _resolve_intraday_watch_scan_stock_codes(
+    config: Config,
+    stock_codes: Optional[List[str]],
+) -> List[str]:
+    if stock_codes is not None:
+        return list(dict.fromkeys(stock_codes))
+
+    refresh_stock_list = getattr(config, "refresh_stock_list", None)
+    if callable(refresh_stock_list):
+        refresh_stock_list()
+    return list(dict.fromkeys(getattr(config, "stock_list", []) or []))
+
+
+def _prepare_intraday_watch_scan_startup_data(
+    *,
+    config: Config,
+    stock_codes: Optional[List[str]],
+) -> None:
+    startup_codes = _resolve_intraday_watch_scan_stock_codes(config, stock_codes)
+    if not startup_codes:
+        logger.info("[IntradayWatch] 启动准备未找到自选股，跳过上一交易日数据预取")
+        return
+
+    try:
+        from src.services.intraday_monitor_service import prepare_intraday_watch_scan_startup_data
+
+        prepare_intraday_watch_scan_startup_data(
+            config=config,
+            stock_codes=startup_codes,
+        )
+    except Exception as exc:  # pragma: no cover - fail-open startup guard
+        logger.warning("[IntradayWatch] 启动准备上一交易日数据失败（已降级跳过）: %s", exc)
+
+
 def run_full_analysis(
     config: Config,
     args: argparse.Namespace,
-    stock_codes: Optional[List[str]] = None
+    stock_codes: Optional[List[str]] = None,
+    *,
+    is_startup_immediate_run: bool = False,
 ):
     """
     执行完整的分析流程（个股 + 大盘复盘）
@@ -414,8 +486,9 @@ def run_full_analysis(
     """
     # Import pipeline modules outside the broad try/except so that import-time
     # failures propagate to the caller instead of being silently swallowed.
-    from src.core.market_review import run_market_review
+    from src.core.market_review import build_market_review_push_content, run_market_review
     from src.core.pipeline import StockAnalysisPipeline
+    from src.core.trading_calendar import get_market_for_stock, is_market_intraday_window
 
     try:
         # Issue #529: Hot-reload STOCK_LIST from .env on each scheduled run
@@ -437,17 +510,59 @@ def run_full_analysis(
             logger.info("今日休市股票已跳过: %s", skipped)
         stock_codes = filtered_codes
 
+        is_scheduled_run = bool(
+            getattr(args, 'schedule', False) or getattr(config, 'schedule_enabled', False)
+        )
+        intraday_single_stock_mode = False
+        if is_scheduled_run and stock_codes:
+            intraday_single_stock_mode = any(
+                market and is_market_intraday_window(market)
+                for code in stock_codes
+                for market in [get_market_for_stock(code)]
+            )
+
         # 命令行参数 --single-notify 覆盖配置（#55）
         if getattr(args, 'single_notify', False):
             config.single_stock_notify = True
+        elif intraday_single_stock_mode:
+            config.single_stock_notify = True
+            logger.info("当前为盘中 schedule 运行：强制切换为单股逐条推送")
+
+        notifications_enabled_for_run = not args.no_notify
+        if is_startup_immediate_run and notifications_enabled_for_run:
+            notifications_enabled_for_run = False
+            logger.info("启动即时执行仅做服务热身，跳过个股汇总推送与复盘推送")
+
+        market_review_push_allowed, market_review_push_reason, market_review_push_marker = (
+            _evaluate_market_review_push_eligibility(config)
+        )
+        market_review_enabled_for_run = (
+            config.market_review_enabled
+            and not getattr(args, 'no_market_review', False)
+        )
+        if is_startup_immediate_run and market_review_enabled_for_run:
+            market_review_push_allowed = False
+            market_review_push_reason = "启动即时执行仅做服务热身，跳过复盘推送与复盘文档创建"
+        if intraday_single_stock_mode and market_review_enabled_for_run:
+            market_review_enabled_for_run = False
+            market_review_push_allowed = False
+            market_review_push_reason = "盘中时段跳过大盘复盘长消息，仅保留单股逐条推送"
+
+        if market_review_enabled_for_run:
+            if market_review_push_allowed:
+                logger.info("本次允许复盘推送：%s", market_review_push_reason)
+            else:
+                logger.info("本次仅生成复盘内容，不执行复盘推送：%s", market_review_push_reason)
+        elif intraday_single_stock_mode and config.market_review_enabled:
+            logger.info("本次盘中运行跳过大盘复盘：%s", market_review_push_reason)
 
         # Issue #190: 个股与大盘复盘合并推送
         merge_notification = (
             getattr(config, 'merge_email_notification', False)
-            and config.market_review_enabled
-            and not getattr(args, 'no_market_review', False)
+            and market_review_enabled_for_run
             and not config.single_stock_notify
         )
+        effective_merge_notification = merge_notification and market_review_push_allowed
 
         # 创建调度器
         save_context_snapshot = None
@@ -466,16 +581,15 @@ def run_full_analysis(
         results = pipeline.run(
             stock_codes=stock_codes,
             dry_run=args.dry_run,
-            send_notification=not args.no_notify,
-            merge_notification=merge_notification
+            send_notification=notifications_enabled_for_run,
+            merge_notification=effective_merge_notification
         )
 
         # Issue #128: 分析间隔 - 在个股分析和大盘分析之间添加延迟
         analysis_delay = getattr(config, 'analysis_delay', 0)
         if (
             analysis_delay > 0
-            and config.market_review_enabled
-            and not args.no_market_review
+            and market_review_enabled_for_run
             and effective_region != ''
         ):
             logger.info(f"等待 {analysis_delay} 秒后执行大盘复盘（避免API限流）...")
@@ -483,28 +597,33 @@ def run_full_analysis(
 
         # 2. 运行大盘复盘（如果启用且不是仅个股模式）
         market_report = ""
+        market_review_notify_result: dict[str, bool] = {}
         if (
-            config.market_review_enabled
-            and not args.no_market_review
+            market_review_enabled_for_run
             and effective_region != ''
         ):
             review_result = run_market_review(
                 notifier=pipeline.notifier,
                 analyzer=pipeline.analyzer,
                 search_service=pipeline.search_service,
-                send_notification=not args.no_notify,
-                merge_notification=merge_notification,
+                send_notification=notifications_enabled_for_run and market_review_push_allowed,
+                merge_notification=effective_merge_notification,
                 override_region=effective_region,
+                notify_result=market_review_notify_result,
             )
             # 如果有结果，赋值给 market_report 用于后续飞书文档生成
             if review_result:
                 market_report = review_result
 
         # Issue #190: 合并推送（个股+大盘复盘）
-        if merge_notification and (results or market_report) and not args.no_notify:
+        if effective_merge_notification and (results or market_report) and notifications_enabled_for_run:
             parts = []
             if market_report:
-                parts.append(f"# 📈 大盘复盘\n\n{market_report}")
+                market_push_content = build_market_review_push_content(
+                    market_report,
+                    getattr(config, 'report_language', 'zh'),
+                )
+                parts.append(market_push_content or market_report)
             if results:
                 dashboard_content = pipeline.notifier.generate_aggregate_report(
                     results,
@@ -516,8 +635,12 @@ def run_full_analysis(
                 if pipeline.notifier.is_available():
                     if pipeline.notifier.send(combined_content, email_send_to_all=True):
                         logger.info("已合并推送（个股+大盘复盘）")
+                        _mark_market_review_pushed(market_review_push_marker)
                     else:
                         logger.warning("合并推送失败")
+
+        if market_review_notify_result.get("notification_sent"):
+            _mark_market_review_pushed(market_review_push_marker)
 
         # 输出摘要
         if results:
@@ -536,7 +659,7 @@ def run_full_analysis(
             from src.feishu_doc import FeishuDocManager
 
             feishu_doc = FeishuDocManager()
-            if feishu_doc.is_configured() and (results or market_report):
+            if feishu_doc.is_configured() and market_report and market_review_push_allowed:
                 logger.info("正在创建飞书云文档...")
 
                 # 1. 准备标题 "01-01 13:01大盘复盘"
@@ -566,6 +689,8 @@ def run_full_analysis(
                     # 可选：将文档链接也推送到群里
                     if not args.no_notify:
                         pipeline.notifier.send(f"[{now.strftime('%Y-%m-%d %H:%M')}] 复盘文档创建成功: {doc_url}")
+            elif feishu_doc.is_configured() and market_report:
+                logger.info("本次非复盘推送时点或今日已推送，跳过创建飞书复盘文档")
 
         except Exception as e:
             logger.error(f"飞书文档生成失败: {e}")
@@ -621,12 +746,6 @@ def start_api_server(host: str, port: int, config: Config) -> None:
     logger.info(f"FastAPI 服务已启动: http://{host}:{port}")
 
 
-def _is_truthy_env(var_name: str, default: str = "true") -> bool:
-    """Parse common truthy / falsy environment values."""
-    value = os.getenv(var_name, default).strip().lower()
-    return value not in {"0", "false", "no", "off"}
-
-
 def start_bot_stream_clients(config: Config) -> None:
     """Start bot stream clients when enabled in config."""
     # 启动钉钉 Stream 客户端
@@ -660,6 +779,74 @@ def start_bot_stream_clients(config: Config) -> None:
             logger.error(f"[Main] Failed to start Feishu Stream client: {exc}")
 
 
+def _should_start_cloud_bridge_executor(
+    config: Config,
+    *,
+    start_serve: bool,
+    schedule_mode: bool,
+) -> bool:
+    if not getattr(config, 'cloud_bridge_executor_enabled', False):
+        return False
+    logger.warning(
+        "检测到 CLOUD_BRIDGE_EXECUTOR_ENABLED=true，但 Cloud Bridge 执行器已停用；"
+        "当前版本统一使用 direct-fastapi，请改用反向代理或内网穿透暴露 FastAPI。"
+    )
+    return False
+
+
+def start_cloud_bridge_executor(config: Config):
+    """Start the local Cloud Bridge executor in a background thread."""
+    from src.cloud_bridge import CloudBridgeExecutor
+
+    executor = CloudBridgeExecutor(config)
+    executor.start()
+    return executor
+
+
+def _send_feishu_startup_notification(
+    config: Config,
+    *,
+    modes: List[str],
+    host: Optional[str] = None,
+    port: Optional[int] = None,
+) -> None:
+    """Send a best-effort Feishu startup notification for long-running modes."""
+    if not getattr(config, 'feishu_webhook_url', None):
+        return
+
+    try:
+        from src.notification_sender import FeishuSender
+
+        sender = FeishuSender(config)
+        started_at = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        mode_text = ' + '.join(modes) if modes else '未知模式'
+        host_name = platform.node() or 'unknown-host'
+
+        lines = [
+            "## 启动通知",
+            "",
+            f"- 服务已启动：A股自选股智能分析系统",
+            f"- 模式：{mode_text}",
+            f"- 时间：{started_at}",
+            f"- 主机：{host_name}",
+            f"- 进程 PID：{os.getpid()}",
+        ]
+
+        if host is not None and port is not None:
+            lines.append(f"- Web 地址：http://{host}:{port}")
+
+        if '定时任务' in modes:
+            lines.append(f"- 定时执行时间：{config.schedule_time}")
+
+        content = "\n".join(lines)
+        if sender.send_to_feishu(content):
+            logger.info("飞书启动通知发送成功")
+        else:
+            logger.warning("飞书启动通知发送失败，但不会影响服务继续启动")
+    except Exception as exc:
+        logger.warning("发送飞书启动通知时出现异常，已忽略: %s", exc)
+
+
 def _resolve_scheduled_stock_codes(stock_codes: Optional[List[str]]) -> Optional[List[str]]:
     """Scheduled runs should always read the latest persisted watchlist."""
     if stock_codes is not None:
@@ -674,6 +861,37 @@ def _reload_runtime_config() -> Config:
     _reload_env_file_values_preserving_overrides()
     Config.reset_instance()
     return get_config()
+
+
+def _get_market_review_push_marker_path(target_date) -> Path:
+    reports_dir = Path(__file__).resolve().parent / "reports"
+    date_str = target_date.strftime("%Y%m%d")
+    return reports_dir / f"market_review_pushed_{date_str}.marker"
+
+
+def _evaluate_market_review_push_eligibility(config: Config) -> Tuple[bool, str, Path]:
+    tz_cn = timezone(timedelta(hours=8))
+    now = datetime.now(tz_cn)
+    marker_path = _get_market_review_push_marker_path(now.date())
+    expected_time = (getattr(config, 'schedule_time', '') or '').strip()
+    current_time = now.strftime('%H:%M')
+
+    if not expected_time:
+        return False, "未配置 SCHEDULE_TIME，跳过复盘推送", marker_path
+
+    if current_time != expected_time:
+        return False, f"当前时间 {current_time} 不等于计划推送时间 {expected_time}", marker_path
+
+    if marker_path.exists():
+        return False, f"今日复盘已推送，跳过重复推送 ({marker_path.name})", marker_path
+
+    return True, "满足复盘推送时间且今日尚未推送", marker_path
+
+
+def _mark_market_review_pushed(marker_path: Path) -> None:
+    marker_path.parent.mkdir(parents=True, exist_ok=True)
+    tz_cn = timezone(timedelta(hours=8))
+    marker_path.write_text(datetime.now(tz_cn).isoformat(), encoding='utf-8')
 
 
 def _build_schedule_time_provider(default_schedule_time: str):
@@ -787,6 +1005,34 @@ def main() -> int:
     if bot_clients_started:
         start_bot_stream_clients(config)
 
+    cloud_bridge_executor = None
+    schedule_mode = args.schedule or config.schedule_enabled
+    if _should_start_cloud_bridge_executor(
+        config,
+        start_serve=start_serve,
+        schedule_mode=schedule_mode,
+    ):
+        try:
+            cloud_bridge_executor = start_cloud_bridge_executor(config)
+        except Exception as e:
+            logger.error(f"启动 Cloud Bridge 执行器失败: {e}")
+
+    startup_modes: List[str] = []
+    if start_serve:
+        startup_modes.append("Web 服务")
+    if schedule_mode:
+        startup_modes.append("定时任务")
+    if cloud_bridge_executor is not None:
+        startup_modes.append("Cloud Bridge 执行器")
+
+    if startup_modes:
+        _send_feishu_startup_notification(
+            config,
+            modes=startup_modes,
+            host=args.host if start_serve else None,
+            port=args.port if start_serve else None,
+        )
+
     # === 仅 Web 服务模式：不自动执行分析 ===
     if args.serve_only:
         logger.info("模式: 仅 Web 服务")
@@ -843,6 +1089,11 @@ def main() -> int:
 
             logger.info("模式: 仅大盘复盘")
             notifier = NotificationService()
+            market_review_push_allowed, market_review_push_reason, market_review_push_marker = (
+                _evaluate_market_review_push_eligibility(config)
+            )
+            if not args.no_notify and not market_review_push_allowed:
+                logger.info("本次仅生成复盘内容，不执行复盘推送：%s", market_review_push_reason)
 
             # 初始化搜索服务和分析器（如果有配置）
             search_service = None
@@ -870,19 +1121,22 @@ def main() -> int:
             else:
                 logger.warning("未检测到 API Key (Gemini/OpenAI)，将仅使用模板生成报告")
 
+            market_review_notify_result: dict[str, bool] = {}
             run_market_review(
                 notifier=notifier,
                 analyzer=analyzer,
                 search_service=search_service,
-                send_notification=not args.no_notify,
+                send_notification=(not args.no_notify) and market_review_push_allowed,
                 override_region=effective_region,
+                notify_result=market_review_notify_result,
             )
+            if market_review_notify_result.get("notification_sent"):
+                _mark_market_review_pushed(market_review_push_marker)
             return 0
 
         # 模式2: 定时任务模式
-        if args.schedule or config.schedule_enabled:
+        if schedule_mode:
             logger.info("模式: 定时任务")
-            logger.info(f"每日执行时间: {config.schedule_time}")
 
             # Determine whether to run immediately:
             # Command line arg --no-run-immediately overrides config if present.
@@ -895,11 +1149,20 @@ def main() -> int:
 
             from src.scheduler import run_with_schedule
             scheduled_stock_codes = _resolve_scheduled_stock_codes(stock_codes)
+            logger.info(f"每日执行时间: {config.schedule_time}")
             schedule_time_provider = _build_schedule_time_provider(config.schedule_time)
+            startup_immediate_run_pending = {"value": should_run_immediately}
 
             def scheduled_task():
                 runtime_config = _reload_runtime_config()
-                run_full_analysis(runtime_config, args, scheduled_stock_codes)
+                is_startup_run = bool(startup_immediate_run_pending["value"])
+                startup_immediate_run_pending["value"] = False
+                run_full_analysis(
+                    runtime_config,
+                    args,
+                    scheduled_stock_codes,
+                    is_startup_immediate_run=is_startup_run,
+                )
 
             background_tasks = []
             if getattr(config, 'agent_event_monitor_enabled', False):
@@ -923,6 +1186,84 @@ def main() -> int:
                 else:
                     logger.info("EventMonitor 已启用，但未加载到有效规则，跳过后台提醒任务")
 
+            if getattr(config, 'intraday_position_monitor_enabled', False):
+                from src.services.intraday_monitor_service import run_intraday_position_monitor_once
+
+                interval_minutes = max(
+                    1,
+                    getattr(config, 'intraday_position_monitor_interval_minutes', 2),
+                )
+
+                def intraday_position_monitor_task():
+                    if getattr(args, 'no_notify', False):
+                        return
+                    runtime_config = _reload_runtime_config()
+                    run_intraday_position_monitor_once(config=runtime_config)
+                    # Sandbox-parity 止盈止损：与沙盒 tight_minus2 / max_hold 同步；
+                    # 仅对 intraday_sub_books 里的账本生效，且自带开关保护。
+                    if getattr(runtime_config, 'intraday_stop_monitor_enabled', False):
+                        try:
+                            from src.services.intraday_stop_monitor_service import (
+                                run_intraday_stop_monitor_once,
+                            )
+                            run_intraday_stop_monitor_once(config=runtime_config)
+                        except Exception as exc:
+                            logger.warning("[IntradayStop] 巡检异常（已降级跳过本轮）: %s", exc)
+
+                background_tasks.append({
+                    "task": intraday_position_monitor_task,
+                    "interval_seconds": interval_minutes * 60,
+                    "run_immediately": False,
+                    "name": "intraday_position_monitor",
+                })
+
+            if getattr(config, 'intraday_watch_scan_enabled', False):
+                from src.services.intraday_monitor_service import run_intraday_watch_scan_once
+
+                configured_interval = max(
+                    1,
+                    getattr(config, 'intraday_watch_scan_interval_minutes', _INTRADAY_WATCH_SCAN_INTERVAL_MINUTES),
+                )
+                if configured_interval != _INTRADAY_WATCH_SCAN_INTERVAL_MINUTES:
+                    logger.info(
+                        "intraday_watch_scan 固定按开盘时间对齐的 10 分钟节拍运行，忽略当前配置值 %s 分钟",
+                        configured_interval,
+                    )
+
+                _prepare_intraday_watch_scan_startup_data(
+                    config=config,
+                    stock_codes=scheduled_stock_codes,
+                )
+
+                from src.core.trading_calendar import is_market_session_active as _intraday_session_active_checker
+
+                def intraday_watch_scan_should_run(
+                    session_active_checker=_intraday_session_active_checker,
+                ) -> bool:
+                    runtime_config = _reload_runtime_config()
+                    return _should_run_intraday_watch_scan_immediately(
+                        scheduled_stock_codes,
+                        fallback_stock_codes=list(getattr(runtime_config, 'stock_list', []) or []),
+                        session_active_checker=session_active_checker,
+                    )
+
+                def intraday_watch_scan_task():
+                    runtime_config = _reload_runtime_config()
+                    run_intraday_watch_scan_once(
+                        config=runtime_config,
+                        args=args,
+                        stock_codes=scheduled_stock_codes,
+                    )
+
+                background_tasks.append({
+                    "task": intraday_watch_scan_task,
+                    "interval_seconds": _INTRADAY_WATCH_SCAN_INTERVAL_MINUTES * 60,
+                    "run_immediately": False,
+                    "align_to_wall_clock": True,
+                    "should_run": intraday_watch_scan_should_run,
+                    "name": "intraday_watch_scan",
+                })
+
             run_with_schedule(
                 task=scheduled_task,
                 schedule_time=config.schedule_time,
@@ -941,7 +1282,7 @@ def main() -> int:
         logger.info("\n程序执行完成")
 
         # 如果启用了服务且是非定时任务模式，保持程序运行
-        keep_running = start_serve and not (args.schedule or config.schedule_enabled)
+        keep_running = start_serve and not schedule_mode
         if keep_running:
             logger.info("API 服务运行中 (按 Ctrl+C 退出)...")
             try:
@@ -959,6 +1300,13 @@ def main() -> int:
     except Exception as e:
         logger.exception(f"程序执行失败: {e}")
         return 1
+
+    finally:
+        if cloud_bridge_executor is not None:
+            try:
+                cloud_bridge_executor.stop()
+            except Exception as exc:
+                logger.warning("关闭 Cloud Bridge 执行器失败: %s", exc)
 
 
 if __name__ == "__main__":

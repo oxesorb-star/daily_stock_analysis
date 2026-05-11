@@ -349,6 +349,8 @@ class AnalysisResult:
 
     # ========== 决策仪表盘 (新增) ==========
     dashboard: Optional[Dict[str, Any]] = None  # 完整的决策仪表盘数据
+    trading_discipline: Optional[Dict[str, Any]] = None  # Intraday trading discipline snapshot
+    agent_metadata: Optional[Dict[str, Any]] = None  # Agent/rule-only execution metadata
 
     # ========== 走势分析 ==========
     trend_analysis: str = ""  # 走势形态分析（支撑位、压力位、趋势线等）
@@ -395,6 +397,24 @@ class AnalysisResult:
     # ========== 历史对比（Report Engine P0）==========
     query_id: Optional[str] = None  # 本次分析 query_id，用于历史对比时排除本次记录
 
+    def resolve_trading_discipline(
+        self,
+        *,
+        query_id: Optional[str] = None,
+        created_at: Optional[str] = None,
+        as_of: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        """Return a normalized discipline snapshot for intraday consumers."""
+        base = dict(self.trading_discipline or {}) if isinstance(self.trading_discipline, dict) else {}
+        base.setdefault("code", self.code)
+        base.setdefault("stock_code", self.code)
+        base.setdefault("query_id", query_id or self.query_id)
+        if created_at is not None:
+            base.setdefault("created_at", created_at)
+        if as_of is not None:
+            base.setdefault("as_of", str(as_of))
+        return base
+
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典"""
         return {
@@ -407,6 +427,8 @@ class AnalysisResult:
             'confidence_level': self.confidence_level,
             'report_language': self.report_language,
             'dashboard': self.dashboard,  # 决策仪表盘数据
+            'trading_discipline': self.resolve_trading_discipline(),
+            'agent_metadata': self.agent_metadata,
             'trend_analysis': self.trend_analysis,
             'short_term_outlook': self.short_term_outlook,
             'medium_term_outlook': self.medium_term_outlook,
@@ -431,6 +453,7 @@ class AnalysisResult:
             'current_price': self.current_price,
             'change_pct': self.change_pct,
             'model_used': self.model_used,
+            'query_id': self.query_id,
         }
 
     def get_core_conclusion(self) -> str:

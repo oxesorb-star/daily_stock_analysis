@@ -13,7 +13,7 @@
 """
 
 import logging
-from datetime import date, datetime
+from datetime import date, datetime, time
 from typing import Optional, Set
 from zoneinfo import ZoneInfo
 
@@ -38,6 +38,12 @@ MARKET_TIMEZONE = {
     "cn": "Asia/Shanghai",
     "hk": "Asia/Hong_Kong",
     "us": "America/New_York",
+}
+
+MARKET_SESSION_WINDOWS = {
+    "cn": ((time(9, 30), time(11, 30)), (time(13, 0), time(15, 0))),
+    "hk": ((time(9, 30), time(12, 0)), (time(13, 0), time(16, 0))),
+    "us": ((time(9, 30), time(16, 0)),),
 }
 
 
@@ -184,6 +190,43 @@ def get_open_markets_today() -> Set[str]:
             logger.warning("get_open_markets_today fail-open for %s: %s", mkt, e)
             result.add(mkt)
     return result
+
+
+def is_market_session_active(
+    market: Optional[str], current_time: Optional[datetime] = None
+) -> bool:
+    """Return True when the market is inside a regular intraday session."""
+    market_key = (market or "").strip().lower()
+    if market_key not in MARKET_SESSION_WINDOWS:
+        return False
+
+    market_now = get_market_now(market_key, current_time=current_time)
+    if not is_market_open(market_key, market_now.date()):
+        return False
+
+    now_time = market_now.timetz().replace(tzinfo=None)
+    for start_at, end_at in MARKET_SESSION_WINDOWS[market_key]:
+        if start_at <= now_time <= end_at:
+            return True
+    return False
+
+
+def is_market_intraday_window(
+    market: Optional[str], current_time: Optional[datetime] = None
+) -> bool:
+    """Return True from session open until final close on a trading day."""
+    market_key = (market or "").strip().lower()
+    if market_key not in MARKET_SESSION_WINDOWS:
+        return False
+
+    market_now = get_market_now(market_key, current_time=current_time)
+    if not is_market_open(market_key, market_now.date()):
+        return False
+
+    now_time = market_now.timetz().replace(tzinfo=None)
+    first_open = MARKET_SESSION_WINDOWS[market_key][0][0]
+    final_close = MARKET_SESSION_WINDOWS[market_key][-1][1]
+    return first_open <= now_time <= final_close
 
 
 def compute_effective_region(

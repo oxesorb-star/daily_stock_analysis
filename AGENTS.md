@@ -18,7 +18,10 @@
 - 默认稳定性优先于“顺手优化”；非当前任务直接需要的重构、抽象和基础设施迁移一律克制。
 - 新增配置项时，必须同步更新 `.env.example` 和相关文档。
 - 涉及用户可见能力、CLI/API 行为、部署方式、通知方式、报告结构变化时，必须同步更新相关文档与 `docs/CHANGELOG.md`。
-- `docs/CHANGELOG.md` 的 `[Unreleased]` 段使用**扁平格式**：每条独立一行，格式为 `- [类型] 描述`，类型取值：`新功能`/`改进`/`修复`/`文档`/`测试`/`chore`；**禁止在 `[Unreleased]` 内新增 `### 类目标题`**，以减少并发 PR 的 merge 冲突。发版时由 maintainer 汇总整理成带标题的正式格式。
+- `docs/CHANGELOG.md` 的 `[Unreleased]` 段使用**扁平格式**：每条独立一行，格式为 `- [类型] 描述（北京时间 YYYY-MM-DD HH:MM）`，类型取值：`新功能`/`改进`/`修复`/`文档`/`测试`/`chore`；**禁止在 `[Unreleased]` 内新增 `### 类目标题`**，以减少并发 PR 的 merge 冲突。历史条目若缺少精确时间，不强制回补；发版时由 maintainer 汇总整理成带标题的正式格式。
+- 已明确要求采用“本地私有版本流”时，每个已完成任务都要执行一次**仅本地可见**的 git commit，用于回退；除非用户再次明确要求，否则**禁止** `git push`、`git tag`、创建远端 PR 或把这套版本流暴露到 GitHub。
+- 执行本地私有版本流时，必须同时更新 `docs/CHANGELOG.md` 与 `docs/local-version-history.md`：前者记录仓库级变更摘要，后者记录本地版本号、用途与回退提示；两者从 2026-04-24 起新增条目都要写入**北京时间精确到分钟**的时间戳，历史条目可不追补。
+- 执行本地私有版本流时，如工作树已存在无关改动，只能按文件精确 stage 当前任务涉及的文件，禁止把用户原有未提交内容打包进同一次 commit。
 - `README.md` 用于入门、运行、部署、核心能力总览；更细的模块行为、页面交互、专题配置与排障说明，优先更新对应 `docs/*.md` 或专题文档。
 - 若未更新 `README.md`，需在交付说明或 PR 描述中写明原因，以及本次信息实际落到的文档位置。
 - 变更中英双语文档之一时，需评估另一份是否需要同步；若未同步，交付说明里要写明原因。
@@ -27,7 +30,7 @@
 ## 2. AI 协作资产治理
 
 - `AGENTS.md` 是仓库内 AI 协作规则的唯一真源。
-- `CLAUDE.md` 必须是指向 `AGENTS.md` 的软链接，用于兼容 Claude 生态。
+- `CLAUDE.md` 默认必须是指向 `AGENTS.md` 的软链接，用于兼容 Claude 生态；若当前检出平台无法落地软链接，则允许使用内容严格等于 `AGENTS.md` 的纯文本占位文件作为兼容回退。
 - `.github/copilot-instructions.md` 与 `.github/instructions/*.instructions.md` 是 GitHub Copilot / Coding Agent 的镜像或分层补充；若与本文件冲突，以 `AGENTS.md` 为准。
 - 仓库协作 skill 存放在 `.claude/skills/`，分析产物存放在 `.claude/reviews/`；前者可以入库，后者默认视为本地产物。
 - 根目录 `SKILL.md` 与 `docs/openclaw-skill-integration.md` 属于产品或外部集成说明，不是仓库协作规则真源。
@@ -118,7 +121,11 @@ gh run view <run_id> --log-failed
 5. 只做和当前任务直接相关的最小改动，不顺手夹带无关重构。
 6. 如果发现文档、脚本、工作流描述不一致，优先信任实际代码与工作流，再决定是否顺手修正文档。
 7. 改完后按下面的验证矩阵执行检查。
-8. 最终交付默认要说明：
+8. 如果当前任务处于“本地私有版本流”下，在完成验证后还要：
+  - 更新 `docs/local-version-history.md` 中的当前版本条目
+  - 仅 stage 本任务相关文件
+  - 执行一次本地 commit（不 push）
+9. 最终交付默认要说明：
    - 改了什么
    - 为什么这么改
    - 验证情况
@@ -239,6 +246,7 @@ gh run view <run_id> --log-failed
   - `未验证项`
   - `风险点`
   - `回滚方式`
+- 若当前任务执行了本地私有版本流，交付中还要给出本地版本号，并说明本次 commit 仅存在于本地仓库。
 - 如果是 `docs` 任务，可直接写：`Docs only, tests not run`，但仍需说明是否核对了命令和文件名。
 - 自动 tag 默认不触发，只有 commit title 包含 `#patch`、`#minor`、`#major` 才会触发版本号更新。
 - 手动打 tag 必须使用 annotated tag。
