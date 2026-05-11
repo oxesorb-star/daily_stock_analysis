@@ -1759,6 +1759,196 @@ class NotificationBuilder:
         return f"{emoji} **{title}**\n\n{content}"
     
     @staticmethod
+    def _compact_text(value: Any, *, max_length: int = 80) -> str:
+        text = " ".join(str(value or "").split())
+        if len(text) <= max_length:
+            return text
+        return text[: max_length - 1].rstrip() + "…"
+
+    @staticmethod
+    def _resolve_intraday_discipline(result: AnalysisResult) -> Dict[str, Any]:
+        if isinstance(getattr(result, "trading_discipline", None), dict):
+            return dict(result.trading_discipline or {})
+        resolver = getattr(result, "resolve_trading_discipline", None)
+        if callable(resolver):
+            try:
+                resolved = resolver(query_id=getattr(result, "query_id", None))
+            except TypeError:
+                resolved = resolver()
+            if isinstance(resolved, dict):
+                return dict(resolved)
+        return {}
+
+    @staticmethod
+    def _extract_intraday_levels(result: AnalysisResult, report_language: str) -> List[str]:
+        sniper_points: Dict[str, Any] = {}
+        if isinstance(result.dashboard, dict):
+            battle_plan = result.dashboard.get("battle_plan") or {}
+            if isinstance(battle_plan, dict):
+                sniper_points = battle_plan.get("sniper_points") or {}
+
+        labels = {
+            "ideal_buy": "Entry" if report_language == "en" else "买点",
+            "secondary_buy": "Add" if report_language == "en" else "二买",
+            "stop_loss": "Stop" if report_language == "en" else "止损",
+            "take_profit": "Target" if report_language == "en" else "止盈",
+        }
+        levels: List[str] = []
+        for key, label in labels.items():
+            value = str(sniper_points.get(key) or "").strip()
+            if value:
+                levels.append(f"{label} {value}")
+        return levels
+
+    @staticmethod
+    def build_intraday_signal_alert(
+        result: AnalysisResult,
+        *,
+        action: Optional[str] = None,
+    ) -> str:
+        report_language = normalize_report_language(getattr(result, "report_language", "zh"))
+        display_name = get_localized_stock_name(result.name, result.code, report_language)
+        action_key = str(action or getattr(result, "decision_type", None) or "hold").strip().lower()
+        discipline = NotificationBuilder._resolve_intraday_discipline(result)
+
+        if report_language == "en":
+            action_titles = {
+                "buy": "Buy Order",
+                "add": "Add Signal",
+                "reduce": "Reduce Signal",
+                "sell": "Sell Signal",
+                "hold": "Watch Signal",
+            }
+            title = f"Intraday {action_titles.get(action_key, action_titles['hold'])} | {display_name}({result.code})"
+            labels = {
+                "price": "Price",
+                "score": "Score",
+                "trend": "Trend",
+                "summary": "Summary",
+                "discipline": "Discipline",
+                "levels": "Levels",
+                "next": "Next",
+            }
+        else:
+            action_titles = {
+                "buy": "买入指令",
+                "add": "加仓信号",
+                "reduce": "减仓信号",
+                "sell": "卖出信号",
+                "hold": "观望信号",
+            }
+            title = f"{display_name}({result.code}) 日内{action_titles.get(action_key, action_titles['hold'])}"
+            labels = {
+                "price": "价格",
+                "score": "评分",
+                "trend": "趋势",
+                "summary": "结论",
+                "discipline": "纪律",
+                "levels": "关键位",
+                "next": "下一步",
+            }
+
+        alert_type = {
+            "buy": "success",
+            "add": "success",
+            "reduce": "warning",
+            "sell": "error",
+        }.get(action_key, "info")
+
+        price_parts: List[str] = []
+        if isinstance(getattr(result, "current_price", None), (int, float)):
+            price_parts.append(f"{float(result.current_price):.3f}")
+        if isinstance(getattr(result, "change_pct", None), (int, float)):
+            price_parts.append(f"{float(result.change_pct):+.2f}%")
+        price_text = " | ".join(price_parts) if price_parts else "-"
+
+        core_conclusion = (
+            NotificationBuilder._compact_text(result.get_core_conclusion())
+            or NotificationBuilder._compact_text(getattr(result, "analysis_summary", ""))
+            or NotificationBuilder._compact_text(getattr(result, "buy_reason", ""))
+        )
+        discipline_parts = []
+        for key, label in (
+            ("gate_status", "gate"),
+            ("watch_confirm_status", "watch"),
+            ("thesis_lifecycle_label", "thesis"),
+        ):
+            value = str(discipline.get(key) or "").strip()
+            if value:
+                discipline_parts.append(f"{label}={value}")
+
+        lines = [
+            f"{labels['price']}：{price_text}",
+            f"{labels['score']}：{result.sentiment_score} | {labels['trend']}：{localize_trend_prediction(result.trend_prediction, report_language)}",
+        ]
+        if core_conclusion:
+            lines.append(f"{labels['summary']}：{core_conclusion}")
+        if discipline_parts:
+            lines.append(f"{labels['discipline']}：{' | '.join(discipline_parts)}")
+        levels = NotificationBuilder._extract_intraday_levels(result, report_language)
+        if levels:
+            lines.append(f"{labels['levels']}：{' | '.join(levels)}")
+        next_step = str(
+            discipline.get("position_advice_has_position")
+            if action_key in {"sell", "reduce"}
+            else discipline.get("position_advice_no_position")
+            or getattr(result, "operation_advice", "")
+        ).strip()
+        if next_step:
+            lines.append(f"{labels['next']}：{NotificationBuilder._compact_text(next_step)}")
+
+        return NotificationBuilder.build_simple_alert(
+            title=title,
+            content="\n".join(lines),
+            alert_type=alert_type,
+        )
+
+    @staticmethod
+    def build_intraday_position_alert(
+        *,
+        account_name: str,
+        symbol: str,
+        display_name: str,
+        quantity: float,
+        avg_cost: Optional[float],
+        current_price: float,
+        threshold_price: float,
+        trigger_type: str,
+        report_language: str = "zh",
+    ) -> str:
+        normalized_language = normalize_report_language(report_language)
+        if normalized_language == "en":
+            trigger_label = "Stop Loss" if trigger_type == "stop_loss" else "Take Profit"
+            title = f"Intraday Risk | {display_name}({symbol}) {trigger_label}"
+            next_step = (
+                "Reduce or exit according to plan."
+                if trigger_type == "stop_loss"
+                else "Review partial profit-taking or tighten protection."
+            )
+        else:
+            trigger_label = "止损线" if trigger_type == "stop_loss" else "止盈线"
+            title = f"日内风控 | {display_name}({symbol}) 触发{trigger_label}"
+            next_step = (
+                "优先执行减仓或止损，避免纪律继续失效。"
+                if trigger_type == "stop_loss"
+                else "关注分批止盈或上移保护位，避免利润回撤。"
+            )
+
+        avg_cost_text = f"{avg_cost:.3f}" if isinstance(avg_cost, (int, float)) else "-"
+        lines = [
+            f"账户：{account_name}",
+            f"仓位：{round(quantity, 4)}",
+            f"现价：{current_price:.3f} | 成本：{avg_cost_text}",
+            f"{trigger_label}：{threshold_price:.3f}",
+            f"下一步：{next_step}",
+        ]
+        return NotificationBuilder.build_simple_alert(
+            title=title,
+            content="\n".join(lines),
+            alert_type="error" if trigger_type == "stop_loss" else "warning",
+        )
+
+    @staticmethod
     def build_stock_summary(results: List[AnalysisResult]) -> str:
         """
         构建股票摘要（简短版）
