@@ -409,6 +409,7 @@ def _should_run_intraday_watch_scan_immediately(
     *,
     fallback_stock_codes: Optional[List[str]] = None,
     current_time: Optional[datetime] = None,
+    session_active_checker=None,
 ) -> bool:
     candidate_codes = stock_codes if stock_codes is not None else fallback_stock_codes
     if not candidate_codes:
@@ -416,6 +417,8 @@ def _should_run_intraday_watch_scan_immediately(
 
     from src.core.trading_calendar import get_market_for_stock, is_market_session_active
     from data_provider.base import normalize_stock_code
+
+    checker = session_active_checker or is_market_session_active
 
     active_markets = []
     for code in candidate_codes:
@@ -430,7 +433,7 @@ def _should_run_intraday_watch_scan_immediately(
         return False
 
     return any(
-        is_market_session_active(market, current_time=current_time)
+        checker(market, current_time=current_time)
         for market in active_markets
     )
 
@@ -1232,11 +1235,16 @@ def main() -> int:
                     stock_codes=scheduled_stock_codes,
                 )
 
-                def intraday_watch_scan_should_run() -> bool:
+                from src.core.trading_calendar import is_market_session_active as _intraday_session_active_checker
+
+                def intraday_watch_scan_should_run(
+                    session_active_checker=_intraday_session_active_checker,
+                ) -> bool:
                     runtime_config = _reload_runtime_config()
                     return _should_run_intraday_watch_scan_immediately(
                         scheduled_stock_codes,
                         fallback_stock_codes=list(getattr(runtime_config, 'stock_list', []) or []),
+                        session_active_checker=session_active_checker,
                     )
 
                 def intraday_watch_scan_task():

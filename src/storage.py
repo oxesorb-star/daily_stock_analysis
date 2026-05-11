@@ -50,6 +50,7 @@ from sqlalchemy.orm import (
     Session,
 )
 from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.pool import NullPool
 
 from src.config import get_config
 
@@ -672,6 +673,8 @@ class DatabaseManager:
             engine_kwargs["connect_args"] = {
                 "timeout": self._sqlite_busy_timeout_ms / 1000,
             }
+        if str(db_url).startswith("sqlite:///") and ":memory:" not in str(db_url).lower():
+            engine_kwargs["poolclass"] = NullPool
 
         # 创建数据库引擎
         self._engine = create_engine(

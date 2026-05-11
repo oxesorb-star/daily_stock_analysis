@@ -1343,9 +1343,6 @@ class DataFetcherManager:
             if primary_quote is not None and primary_quote is not tickflow_quote:
                 logger.info(f"[实时行情] {market_label} {stock_code} 成功获取 (来源: {primary_src})")
             primary_quote = self._supplement_quote(
-                stock_code, primary_quote, primary_src, **primary_kw,
-            )
-            primary_quote = self._supplement_quote(
                 stock_code, primary_quote, secondary_src, **secondary_kw,
             )
             if primary_quote is not None:
