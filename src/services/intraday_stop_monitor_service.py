@@ -31,13 +31,20 @@ from data_provider.base import DataFetcherManager
 from src.config import Config
 from src.notification import NotificationService
 from src.services.portfolio_service import PortfolioService
-from src.services.tickflow_sandbox_service import QUANT_DYNAMIC_STOP_PROFILES
 from src.core.trading_calendar import get_market_for_stock, is_market_session_active
 
 logger = logging.getLogger(__name__)
 
 
 STOP_PROFILE_NAME = "tight_minus2"
+QUANT_DYNAMIC_STOP_PROFILES = {
+    "tight_minus2": (
+        (10.0, 1.03, "strong_lock(+3%)"),
+        (5.0, 1.01, "lock_profit(+1%)"),
+        (3.5, 1.0, "breakeven"),
+        (None, 0.98, "fixed(-2.0%)"),
+    ),
+}
 
 
 def _quant_floor(entry_price: float, peak_high: float, profile_name: str) -> Tuple[float, str]:
